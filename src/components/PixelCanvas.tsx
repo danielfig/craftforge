@@ -133,6 +133,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     () => initialEditorState?.showGrid ?? true
   );
   const [hoverCell, setHoverCell] = useState<[number, number] | null>(null);
+  const [templateFilter, setTemplateFilter] = useState<'all' | 'weapon' | 'armor' | 'other'>('all');
 
   // Undo/redo history stacks (up to 30 snapshots)
   const [undoStack, setUndoStack] = useState<string[][]>(() =>
@@ -858,8 +859,50 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
         className="mc-panel-dark"
         style={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '6px' }}
       >
-        <div style={{ fontSize: '11px', fontWeight: 700, color: '#f4f4f4', letterSpacing: '0.5px' }}>
-          🧱 STARTER TEMPLATES (TAP TO LOAD)
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '6px',
+          }}
+        >
+          <div style={{ fontSize: '11px', fontWeight: 700, color: '#f4f4f4', letterSpacing: '0.5px' }}>
+            🧱 STARTER TEMPLATES (TAP TO LOAD)
+          </div>
+          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'weapon', label: '⚔️ Weapons' },
+                { id: 'armor', label: '🛡️ Armor' },
+                { id: 'other', label: '📦 Other' },
+              ] as const
+            ).map((tab) => {
+              const active = templateFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setTemplateFilter(tab.id);
+                    playSound('click');
+                  }}
+                  className={`mc-btn ${active ? 'mc-btn-gold' : ''}`}
+                  style={{
+                    minHeight: '28px',
+                    padding: '2px 8px',
+                    fontSize: '10px',
+                    lineHeight: 1.2,
+                  }}
+                  aria-pressed={active}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
         <div
           style={{
@@ -914,51 +957,58 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
             </button>
           )}
 
-          {templatePreviews.map(({ template, dataUrl }) => (
-            <button
-              key={template.id}
-              type="button"
-              onClick={() => handleLoadTemplate(template)}
-              className="mc-slot"
-              style={{
-                minWidth: '74px',
-                padding: '5px',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                gap: '3px',
-                cursor: 'pointer',
-                flexShrink: 0,
-              }}
-              title={`Load ${template.name}`}
-            >
-              <img
-                src={dataUrl}
-                alt={template.name}
-                className="mc-pixelated"
+          {templatePreviews
+            .filter(({ template }) => {
+              if (templateFilter === 'all') return true;
+              if (templateFilter === 'weapon') return template.category === 'weapon';
+              if (templateFilter === 'armor') return template.category === 'armor';
+              return template.category !== 'weapon' && template.category !== 'armor';
+            })
+            .map(({ template, dataUrl }) => (
+              <button
+                key={template.id}
+                type="button"
+                onClick={() => handleLoadTemplate(template)}
+                className="mc-slot"
                 style={{
-                  width: '40px',
-                  height: '40px',
-                  objectFit: 'contain',
+                  minWidth: '74px',
+                  padding: '5px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: '3px',
+                  cursor: 'pointer',
+                  flexShrink: 0,
                 }}
-              />
-              <span
-                style={{
-                  fontSize: '10px',
-                  color: '#fff',
-                  textShadow: '1px 1px 0 #000',
-                  textAlign: 'center',
-                  lineHeight: 1.15,
-                  maxWidth: '68px',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
+                title={`Load ${template.name}`}
               >
-                {template.name}
-              </span>
-            </button>
-          ))}
+                <img
+                  src={dataUrl}
+                  alt={template.name}
+                  className="mc-pixelated"
+                  style={{
+                    width: '40px',
+                    height: '40px',
+                    objectFit: 'contain',
+                  }}
+                />
+                <span
+                  style={{
+                    fontSize: '10px',
+                    color: '#fff',
+                    textShadow: '1px 1px 0 #000',
+                    textAlign: 'center',
+                    lineHeight: 1.15,
+                    maxWidth: '68px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {template.name}
+                </span>
+              </button>
+            ))}
         </div>
       </div>
     </div>

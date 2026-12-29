@@ -611,7 +611,22 @@ export function saveActivePlayer(playerId: PlayerId | null): void {
   }
 }
 
+export function isLocalModeFromUrl(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search || '');
+    if (!params.has('local')) return false;
+    const val = (params.get('local') || '').trim().toLowerCase();
+    return val !== '0' && val !== 'false';
+  } catch {
+    return false;
+  }
+}
+
 export function loadCloudConfig(): CloudSyncConfig {
+  if (isLocalModeFromUrl()) {
+    return { enabled: false, projectId: '', apiKey: '' };
+  }
   try {
     if (
       typeof window !== 'undefined' &&

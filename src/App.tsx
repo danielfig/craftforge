@@ -104,13 +104,19 @@ export default function App() {
 
   const [muted, setMutedState] = useState<boolean>(() => isMuted());
   const [cloudConfig] = useState<CloudSyncConfig>(() => loadCloudConfig());
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => ({
-    state: loadRealmState().realmCodeHash ? 'syncing' : 'synced',
-    message: loadRealmState().realmCodeHash
-      ? 'Connecting to CraftForge Cloud...'
-      : 'CraftForge Cloud Ready',
-    lastSyncedAt: null,
-  }));
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => {
+    if (!cloudConfig.enabled || !cloudConfig.projectId) {
+      return { state: 'local', message: 'Local Mode', lastSyncedAt: null };
+    }
+    const initialRealm = loadRealmState();
+    return {
+      state: initialRealm.realmCodeHash ? 'syncing' : 'synced',
+      message: initialRealm.realmCodeHash
+        ? 'Connecting to CraftForge Cloud...'
+        : 'CraftForge Cloud Ready',
+      lastSyncedAt: null,
+    };
+  });
 
   // Realm & Invite Modal state
   const [showRealmModal, setShowRealmModal] = useState(false);
