@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { COLOR_PALETTES, ITEM_TEMPLATES, ItemTemplate } from '../assets/templates';
-import { renderPixelsToDataUrl } from '../assets/textures';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { BLANK_TEMPLATE, COLOR_PALETTES, ItemTemplate } from '../assets/templates';
 import { DrawTool, PixelCanvasEditorState } from '../types';
 import { playSound } from '../utils/sounds';
 import { InlineColorPicker } from './InlineColorPicker';
+import { TemplatePicker } from './TemplatePicker';
 
 export type { DrawTool, PixelCanvasEditorState } from '../types';
 
@@ -133,7 +133,6 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     () => initialEditorState?.showGrid ?? true
   );
   const [hoverCell, setHoverCell] = useState<[number, number] | null>(null);
-  const [templateFilter, setTemplateFilter] = useState<'all' | 'weapon' | 'armor' | 'other'>('all');
 
   // Undo/redo history stacks (up to 30 snapshots)
   const [undoStack, setUndoStack] = useState<string[][]>(() =>
@@ -378,28 +377,38 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
   const handleLoadTemplate = useCallback(
     (template: ItemTemplate) => {
-      pushUndo(workingPixelsRef.current.slice());
+      const current = workingPixelsRef.current;
+      const isBlank = template.id === 'blank' || template.pixels.every((p) => !p);
+
+      if (isBlank) {
+        const hasAnyPixel = current.some((p) => p !== '');
+        if (hasAnyPixel) {
+          pushUndo(current.slice());
+          const blank = createBlankPixels();
+          workingPixelsRef.current = blank;
+          onChange(blank);
+          playSound('erase');
+        }
+        onTemplateSelect?.(template);
+        return;
+      }
+
       const next = normalizePixels(template.pixels);
-      workingPixelsRef.current = next;
-      onChange(next);
+      const changed = next.some((v, i) => v !== current[i]);
+      if (changed) {
+        pushUndo(current.slice());
+        workingPixelsRef.current = next;
+        onChange(next);
+      }
       playSound('click');
       onTemplateSelect?.(template);
     },
     [onChange, onTemplateSelect, pushUndo]
   );
 
-  // Pre-render template thumbnails once
-  const templatePreviews = useMemo(() => {
-    return ITEM_TEMPLATES.map((tpl) => ({
-      template: tpl,
-      dataUrl: renderPixelsToDataUrl(tpl.pixels, 3),
-    }));
-  }, []);
-
-  const hasBlankTemplate = useMemo(
-    () => ITEM_TEMPLATES.some((t) => t.id === 'blank' || t.pixels.every((p) => !p)),
-    []
-  );
+  const handleSelectBlank = useCallback(() => {
+    handleLoadTemplate(BLANK_TEMPLATE);
+  }, [handleLoadTemplate]);
 
   const currentPalette = COLOR_PALETTES[selectedPaletteIdx] || COLOR_PALETTES[0];
   const displayPixels = normalizePixels(pixels);
@@ -854,163 +863,12 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
         </div>
       </div>
 
-      {/* Template Quick-Loader Strip (Full width under canvas + rail) */}
-      <div
-        className="mc-panel-dark"
-        style={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '6px' }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '6px',
-          }}
-        >
-          <div style={{ fontSize: '11px', fontWeight: 700, color: '#f4f4f4', letterSpacing: '0.5px' }}>
-            🧱 STARTER TEMPLATES (TAP TO LOAD)
-          </div>
-          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'weapon', label: '⚔️ Weapons' },
-                { id: 'armor', label: '🛡️ Armor' },
-                { id: 'other', label: '📦 Other' },
-              ] as const
-            ).map((tab) => {
-              const active = templateFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => {
-                    setTemplateFilter(tab.id);
-                    playSound('click');
-                  }}
-                  className={`mc-btn ${active ? 'mc-btn-gold' : ''}`}
-                  style={{
-                    minHeight: '28px',
-                    padding: '2px 8px',
-                    fontSize: '10px',
-                    lineHeight: 1.2,
-                  }}
-                  aria-pressed={active}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <div
-          style={{
-            display: 'flex',
-            gap: '8px',
-            overflowX: 'auto',
-            paddingBottom: '4px',
-          }}
-        >
-          {!hasBlankTemplate && (
-            <button
-              type="button"
-              onClick={handleClear}
-              className="mc-slot"
-              style={{
-                minWidth: '72px',
-                padding: '5px',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                gap: '3px',
-                cursor: 'pointer',
-                flexShrink: 0,
-              }}
-              title="Start from a blank canvas"
-            >
-              <div
-                style={{
-                  width: '40px',
-                  height: '40px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: '20px',
-                  background: 'rgba(0,0,0,0.22)',
-                  border: '1px dashed #666',
-                }}
-              >
-                ✨
-              </div>
-              <span
-                style={{
-                  fontSize: '10px',
-                  color: '#fff',
-                  textShadow: '1px 1px 0 #000',
-                  textAlign: 'center',
-                  lineHeight: 1.15,
-                }}
-              >
-                Blank
-              </span>
-            </button>
-          )}
-
-          {templatePreviews
-            .filter(({ template }) => {
-              if (templateFilter === 'all') return true;
-              if (templateFilter === 'weapon') return template.category === 'weapon';
-              if (templateFilter === 'armor') return template.category === 'armor';
-              return template.category !== 'weapon' && template.category !== 'armor';
-            })
-            .map(({ template, dataUrl }) => (
-              <button
-                key={template.id}
-                type="button"
-                onClick={() => handleLoadTemplate(template)}
-                className="mc-slot"
-                style={{
-                  minWidth: '74px',
-                  padding: '5px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  gap: '3px',
-                  cursor: 'pointer',
-                  flexShrink: 0,
-                }}
-                title={`Load ${template.name}`}
-              >
-                <img
-                  src={dataUrl}
-                  alt={template.name}
-                  className="mc-pixelated"
-                  style={{
-                    width: '40px',
-                    height: '40px',
-                    objectFit: 'contain',
-                  }}
-                />
-                <span
-                  style={{
-                    fontSize: '10px',
-                    color: '#fff',
-                    textShadow: '1px 1px 0 #000',
-                    textAlign: 'center',
-                    lineHeight: 1.15,
-                    maxWidth: '68px',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {template.name}
-                </span>
-              </button>
-            ))}
-        </div>
-      </div>
+      {/* Minecraft Template Picker (Full width under canvas + rail) */}
+      <TemplatePicker
+        displayPixels={displayPixels}
+        onSelectTemplate={handleLoadTemplate}
+        onSelectBlank={handleSelectBlank}
+      />
     </div>
   );
 };

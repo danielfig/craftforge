@@ -7,7 +7,7 @@ import {
   PlayerProfile,
   StudioDraft,
 } from '../types';
-import { ItemTemplate } from '../assets/templates';
+import { ITEM_TEMPLATES, ItemTemplate } from '../assets/templates';
 import { renderPixelsToDataUrl } from '../assets/textures';
 import {
   createBlankPixels,
@@ -283,7 +283,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
     return () => window.clearTimeout(timer);
   }, [confirmReset]);
 
-  const previewDataUrl = useMemo(() => renderPixelsToDataUrl(pixels, 6), [pixels]);
+  const previewDataUrl = useMemo(() => renderPixelsToDataUrl(pixels, 4), [pixels]);
   const hasPixels = useMemo(() => pixels.some((p) => p !== ''), [pixels]);
   const hasDraftContent = useMemo(
     () => hasStudioDraftContent({ pixels, name, description, enchanted }),
@@ -306,9 +306,24 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
     [patchDraftAndSchedule]
   );
 
+  const templateDefaultNames = useMemo(
+    () => new Set(ITEM_TEMPLATES.filter((t) => t.id !== 'blank').map((t) => t.name)),
+    []
+  );
+
   const handleTemplateSelect = useCallback(
     (template: ItemTemplate) => {
-      const shouldSetName = !latestDraftRef.current.name.trim() && template.id !== 'blank';
+      const currentName = latestDraftRef.current.name.trim();
+      if (template.id === 'blank') {
+        const shouldClearName = currentName !== '' && templateDefaultNames.has(currentName);
+        if (shouldClearName) {
+          setName('');
+          patchDraftAndSchedule({ name: '' });
+        }
+        setErrorMsg(null);
+        return;
+      }
+      const shouldSetName = !currentName || templateDefaultNames.has(currentName);
       setCategory(template.category);
       if (shouldSetName) {
         setName(template.name);
@@ -319,7 +334,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
         ...(shouldSetName ? { name: template.name } : {}),
       });
     },
-    [patchDraftAndSchedule]
+    [patchDraftAndSchedule, templateDefaultNames]
   );
 
   const handleRandomName = useCallback(() => {
@@ -701,7 +716,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                     src={previewDataUrl}
                     alt={name || 'Item preview'}
                     className="mc-pixelated cf-float-sprite"
-                    style={{ width: '66px', height: '66px', objectFit: 'contain' }}
+                    style={{ width: '64px', height: '64px', objectFit: 'contain' }}
                   />
                 ) : (
                   <span
