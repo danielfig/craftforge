@@ -69,3 +69,54 @@ export interface RealmState {
   players: Record<PlayerId, PlayerProfile>;
   items: CraftItem[];
 }
+
+export type ActiveTab = 'studio' | 'inbox' | 'chest';
+export type DrawTool = 'pencil' | 'eraser' | 'fill' | 'eyedropper';
+export type InboxQueueFilter = 'unvoted' | 'voted' | 'mine' | 'all';
+export type ChestFilterMode =
+  | 'all'
+  | 'graded'
+  | 'pending'
+  | 'needs_vote'
+  | 'hidden'
+  | `player:${PlayerId}`;
+export type ChestSortMode = 'newest' | 'highest';
+
+export interface PixelCanvasEditorState {
+  tool: DrawTool;
+  selectedPaletteIdx: number;
+  activeColor: string;
+  mirrorMode: boolean;
+  showGrid: boolean;
+  undoStack: string[][];
+  redoStack: string[][];
+}
+
+export interface StudioDraft extends PixelCanvasEditorState {
+  version: 1;
+  pixels: string[];
+  name: string;
+  description: string;
+  category: ItemCategory;
+  rarity: ItemRarity;
+  enchanted: boolean;
+  updatedAt: number;
+}
+
+export interface VoteDraft {
+  score: number | null;
+  comment: string;
+  updatedAt: number;
+}
+
+export interface WorkspaceScreenState {
+  version: 1;
+  activeTab: ActiveTab;
+  inboxFilter?: InboxQueueFilter;
+  inboxSelectedItemId: string | null;
+  chestFilter: ChestFilterMode;
+  chestSort: ChestSortMode;
+  voteDrafts: Record<string, VoteDraft>;
+  updatedAt: number;
+}
+

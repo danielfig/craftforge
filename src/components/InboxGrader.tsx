@@ -1,5 +1,13 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { CraftItem, ItemAuthorId, ItemRarity, PlayerId, PlayerProfile } from '../types';
+import {
+  CraftItem,
+  InboxQueueFilter,
+  ItemAuthorId,
+  ItemRarity,
+  PlayerId,
+  PlayerProfile,
+  VoteDraft,
+} from '../types';
 import { AVATARS, renderPixelsToDataUrl } from '../assets/textures';
 import {
   MAX_VOTE_CHANGES,
@@ -16,9 +24,13 @@ export interface InboxGraderProps {
   players: Record<PlayerId, PlayerProfile>;
   currentPlayerId: PlayerId;
   onGradeItem: (itemId: string, grade: number, comment: string) => void;
+  initialFilter?: InboxQueueFilter;
+  initialSelectedItemId?: string | null;
+  voteDrafts?: Record<string, VoteDraft>;
+  onFilterChange?: (filter: InboxQueueFilter) => void;
+  onSelectedItemChange?: (itemId: string | null) => void;
+  onVoteDraftChange?: (itemId: string, draft: VoteDraft | null) => void;
 }
-
-type QueueFilter = 'unvoted' | 'voted' | 'mine' | 'all';
 
 interface GradeRank {
   label: string;
@@ -92,6 +104,12 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   players,
   currentPlayerId,
   onGradeItem,
+  initialFilter,
+  initialSelectedItemId,
+  voteDrafts,
+  onFilterChange,
+  onSelectedItemChange,
+  onVoteDraftChange,
 }) => {
   const votableItems = useMemo(
     () =>
@@ -122,20 +140,25 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     [votableItems, currentPlayerId]
   );
 
-  const [queueFilter, setQueueFilter] = useState<QueueFilter>(() =>
-    unvotedItems.length > 0 ? 'unvoted' : 'all'
+  const [queueFilter, setQueueFilter] = useState<InboxQueueFilter>(
+    () => initialFilter ?? (unvotedItems.length > 0 ? 'unvoted' : 'all')
   );
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(
+    () => initialSelectedItemId ?? null
+  );
   const [selectedGrade, setSelectedGrade] = useState<number | null>(null);
   const [comment, setComment] = useState<string>('');
   const benchRef = useRef<HTMLDivElement | null>(null);
+  const voteDraftsRef = useRef(voteDrafts);
+  voteDraftsRef.current = voteDrafts;
 
   // If user is on 'unvoted' and finishes voting on all items, switch smoothly to 'all'
   useEffect(() => {
     if (queueFilter === 'unvoted' && unvotedItems.length === 0 && votableItems.length > 0) {
       setQueueFilter('all');
+      onFilterChange?.('all');
     }
-  }, [queueFilter, unvotedItems.length, votableItems.length]);
+  }, [queueFilter, unvotedItems.length, votableItems.length, onFilterChange]);
 
   const filteredItems = useMemo(() => {
     if (queueFilter === 'unvoted') return unvotedItems;
@@ -147,14 +170,19 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   // Auto-select first item in current filtered list
   useEffect(() => {
     if (filteredItems.length === 0) {
-      setSelectedItemId(null);
+      if (selectedItemId !== null) {
+        setSelectedItemId(null);
+        onSelectedItemChange?.(null);
+      }
       return;
     }
     const stillExists = filteredItems.some((item) => item.id === selectedItemId);
     if (!stillExists) {
-      setSelectedItemId(filteredItems[0].id);
+      const nextId = filteredItems[0].id;
+      setSelectedItemId(nextId);
+      onSelectedItemChange?.(nextId);
     }
-  }, [filteredItems, selectedItemId]);
+  }, [filteredItems, selectedItemId, onSelectedItemChange]);
 
   const selectedItem = useMemo(
     () => filteredItems.find((item) => item.id === selectedItemId) || filteredItems[0] || null,
@@ -172,6 +200,26 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     ? Math.max(0, MAX_VOTE_CHANGES - (myExistingVote.changesUsed ?? 0))
     : MAX_VOTE_CHANGES;
 
+  const syncVoteDraft = (
+    itemId: string,
+    nextScore: number | null,
+    nextComment: string
+  ) => {
+    const isBaseline = myExistingVote
+      ? nextScore === myExistingVote.score &&
+        nextComment.trim() === (myExistingVote.comment || '').trim()
+      : nextScore === null && nextComment.trim() === '';
+    if (isBaseline) {
+      onVoteDraftChange?.(itemId, null);
+    } else {
+      onVoteDraftChange?.(itemId, {
+        score: nextScore,
+        comment: nextComment,
+        updatedAt: Date.now(),
+      });
+    }
+  };
+
   // Sync draft score/comment when switching selected item or when current player's saved vote changes
   useEffect(() => {
     if (!selectedItem) {
@@ -180,7 +228,11 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
       return;
     }
     const vote = getItemVotes(selectedItem)[currentPlayerId];
-    if (vote) {
+    const savedDraft = canVoteOrChange ? voteDraftsRef.current?.[selectedItem.id] : undefined;
+    if (savedDraft) {
+      setSelectedGrade(savedDraft.score);
+      setComment(savedDraft.comment);
+    } else if (vote) {
       setSelectedGrade(vote.score);
       setComment(vote.comment || '');
     } else {
@@ -193,6 +245,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     myExistingVote?.score,
     myExistingVote?.comment,
     myExistingVote?.changesUsed,
+    canVoteOrChange,
   ]);
 
   // Render pixel art data URLs for all votable items
@@ -209,15 +262,17 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   const handleSelectItem = (itemId: string) => {
     playSound('chest');
     setSelectedItemId(itemId);
+    onSelectedItemChange?.(itemId);
     if (window.innerWidth < 900 && benchRef.current) {
       benchRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
 
   const handlePickScore = (score: number) => {
-    if (!canVoteOrChange) return;
+    if (!canVoteOrChange || !selectedItem) return;
     playSound('grade');
     setSelectedGrade(score);
+    syncVoteDraft(selectedItem.id, score, comment);
   };
 
   const hasChangedFromExisting = useMemo(() => {
@@ -236,6 +291,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   const handleSubmit = () => {
     if (!selectedItem || selectedGrade === null || !canSubmit) return;
     playSound('xp');
+    onVoteDraftChange?.(selectedItem.id, null);
     onGradeItem(selectedItem.id, selectedGrade, comment.trim());
   };
 
@@ -405,7 +461,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   { id: 'voted', label: `My Votes (${votedItems.length})` },
                   { id: 'mine', label: `My Items (${myCreatedItems.length})` },
                   { id: 'all', label: `All (${votableItems.length})` },
-                ] as { id: QueueFilter; label: string }[]
+                ] as { id: InboxQueueFilter; label: string }[]
               ).map((tab) => (
                 <button
                   key={tab.id}
@@ -414,6 +470,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   onClick={() => {
                     playSound('click');
                     setQueueFilter(tab.id);
+                    onFilterChange?.(tab.id);
                   }}
                   style={{
                     flex: '1 1 auto',
@@ -1210,18 +1267,37 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
 
               {/* Optional Note + Quick-Tap Tablet Chips */}
               <div style={{ opacity: canVoteOrChange ? 1 : 0.65 }}>
-                <label
-                  htmlFor="grade-comment-input"
+                <div
                   style={{
-                    display: 'block',
-                    fontFamily: "'Silkscreen', monospace",
-                    fontSize: '0.78rem',
-                    color: '#2b2b2b',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
                     marginBottom: '6px',
                   }}
                 >
-                  VOTE NOTE (OPTIONAL):
-                </label>
+                  <label
+                    htmlFor="grade-comment-input"
+                    style={{
+                      fontFamily: "'Silkscreen', monospace",
+                      fontSize: '0.78rem',
+                      color: '#2b2b2b',
+                    }}
+                  >
+                    VOTE NOTE (OPTIONAL):
+                  </label>
+                  {selectedItem && canVoteOrChange && Boolean(voteDrafts?.[selectedItem.id]) && (
+                    <span
+                      style={{
+                        fontFamily: "'Silkscreen', monospace",
+                        fontSize: '0.68rem',
+                        color: '#1b6b1b',
+                      }}
+                    >
+                      ✓ Draft saved
+                    </span>
+                  )}
+                </div>
                 <input
                   id="grade-comment-input"
                   type="text"
@@ -1230,7 +1306,13 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   value={comment}
                   maxLength={120}
                   placeholder="Super cool power!"
-                  onChange={(e) => setComment(e.target.value)}
+                  onChange={(e) => {
+                    const nextComment = e.target.value;
+                    setComment(nextComment);
+                    if (selectedItem && canVoteOrChange) {
+                      syncVoteDraft(selectedItem.id, selectedGrade, nextComment);
+                    }
+                  }}
                   style={{
                     width: '100%',
                     boxSizing: 'border-box',
@@ -1255,6 +1337,9 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                         onClick={() => {
                           playSound('click');
                           setComment(note);
+                          if (selectedItem) {
+                            syncVoteDraft(selectedItem.id, selectedGrade, note);
+                          }
                         }}
                         style={{
                           fontSize: '0.74rem',

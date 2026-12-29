@@ -1,5 +1,14 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { CraftItem, ItemAuthorId, ItemRarity, PlayerId, PlayerProfile } from '../types';
+import {
+  ChestFilterMode,
+  ChestSortMode,
+  CraftItem,
+  ItemAuthorId,
+  ItemRarity,
+  PlayerId,
+  PlayerProfile,
+  VoteDraft,
+} from '../types';
 import { AVATARS, renderPixelsToDataUrl } from '../assets/textures';
 import {
   MAX_VOTE_CHANGES,
@@ -17,10 +26,13 @@ export interface SharedChestProps {
   currentPlayerId: PlayerId;
   onToggleHideItem?: (itemId: string) => void;
   onVoteItem?: (itemId: string, score: number, comment: string) => void;
+  initialFilter?: ChestFilterMode;
+  initialSort?: ChestSortMode;
+  voteDrafts?: Record<string, VoteDraft>;
+  onFilterChange?: (filter: ChestFilterMode) => void;
+  onSortChange?: (sort: ChestSortMode) => void;
+  onVoteDraftChange?: (itemId: string, draft: VoteDraft | null) => void;
 }
-
-type FilterMode = 'all' | 'graded' | 'pending' | 'needs_vote' | 'hidden' | `player:${PlayerId}`;
-type SortMode = 'newest' | 'highest';
 
 const SCORE_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
@@ -87,9 +99,15 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   currentPlayerId,
   onToggleHideItem,
   onVoteItem,
+  initialFilter,
+  initialSort,
+  voteDrafts,
+  onFilterChange,
+  onSortChange,
+  onVoteDraftChange,
 }) => {
-  const [filter, setFilter] = useState<FilterMode>('all');
-  const [sort, setSort] = useState<SortMode>('newest');
+  const [filter, setFilter] = useState<ChestFilterMode>(() => initialFilter ?? 'all');
+  const [sort, setSort] = useState<ChestSortMode>(() => initialSort ?? 'newest');
   const [inspectItemId, setInspectItemId] = useState<string | null>(null);
   const [modalScore, setModalScore] = useState<number | null>(null);
   const [modalComment, setModalComment] = useState<string>('');
@@ -111,13 +129,15 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   useEffect(() => {
     if (filter === 'hidden' && myHiddenItems.length === 0) {
       setFilter('all');
+      onFilterChange?.('all');
     } else if (filter.startsWith('player:')) {
       const targetId = filter.slice('player:'.length);
       if (!players[targetId]) {
         setFilter('all');
+        onFilterChange?.('all');
       }
     }
-  }, [filter, myHiddenItems.length, players]);
+  }, [filter, myHiddenItems.length, players, onFilterChange]);
 
   // Compute top stats (excluding hidden and starter demo items) dynamically for all players
   const stats = useMemo(() => {
@@ -195,14 +215,16 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [inspectItem]);
 
-  const handleFilterChange = (next: FilterMode) => {
+  const handleFilterChange = (next: ChestFilterMode) => {
     playSound('click');
     setFilter(next);
+    onFilterChange?.(next);
   };
 
-  const handleSortChange = (next: SortMode) => {
+  const handleSortChange = (next: ChestSortMode) => {
     playSound('click');
     setSort(next);
+    onSortChange?.(next);
   };
 
   const handleOpenInspect = (itemId: string) => {
@@ -210,7 +232,15 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     setInspectItemId(itemId);
     const target = items.find((i) => i.id === itemId);
     const existingVote = target ? getItemVotes(target)[currentPlayerId] : undefined;
-    if (existingVote) {
+    const savedDraft =
+      target && target.creatorId !== currentPlayerId && canPlayerChangeVote(existingVote)
+        ? voteDrafts?.[itemId]
+        : undefined;
+    if (savedDraft) {
+      setModalScore(savedDraft.score);
+      setModalComment(savedDraft.comment);
+      setShowVoteEditor(true);
+    } else if (existingVote) {
       setModalScore(existingVote.score);
       setModalComment(existingVote.comment || '');
       setShowVoteEditor(false);
@@ -390,13 +420,13 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               { id: 'pending', label: 'No Votes Yet' },
               { id: 'needs_vote', label: 'Needs My Vote' },
               ...playerList.map((p) => ({
-                id: `player:${p.id}` as FilterMode,
+                id: `player:${p.id}` as ChestFilterMode,
                 label: `By ${p.name}`,
               })),
               ...(myHiddenItems.length > 0
-                ? [{ id: 'hidden' as FilterMode, label: `🙈 Hidden (${myHiddenItems.length})` }]
+                ? [{ id: 'hidden' as ChestFilterMode, label: `🙈 Hidden (${myHiddenItems.length})` }]
                 : []),
-            ] as { id: FilterMode; label: string }[]
+            ] as { id: ChestFilterMode; label: string }[]
           ).map((btn) => (
             <button
               key={btn.id}
@@ -1359,6 +1389,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                       className="mc-btn"
                                       onClick={() => {
                                         playSound('click');
+                                        onVoteDraftChange?.(inspectItem.id, null);
                                         setShowVoteEditor(false);
                                       }}
                                       style={{
@@ -1389,6 +1420,20 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                         onClick={() => {
                                           playSound('grade');
                                           setModalScore(score);
+                                          const isBaseline = myVote
+                                            ? score === myVote.score &&
+                                              modalComment.trim() === (myVote.comment || '').trim()
+                                            : false;
+                                          onVoteDraftChange?.(
+                                            inspectItem.id,
+                                            isBaseline
+                                              ? null
+                                              : {
+                                                  score,
+                                                  comment: modalComment,
+                                                  updatedAt: Date.now(),
+                                                }
+                                          );
                                         }}
                                         style={{
                                           minHeight: '38px',
@@ -1415,7 +1460,24 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                   value={modalComment}
                                   maxLength={120}
                                   placeholder="Optional note (e.g. Super cool!)"
-                                  onChange={(e) => setModalComment(e.target.value)}
+                                  onChange={(e) => {
+                                    const nextComment = e.target.value;
+                                    setModalComment(nextComment);
+                                    const isBaseline = myVote
+                                      ? modalScore === myVote.score &&
+                                        nextComment.trim() === (myVote.comment || '').trim()
+                                      : modalScore === null && nextComment.trim() === '';
+                                    onVoteDraftChange?.(
+                                      inspectItem.id,
+                                      isBaseline
+                                        ? null
+                                        : {
+                                            score: modalScore,
+                                            comment: nextComment,
+                                            updatedAt: Date.now(),
+                                          }
+                                    );
+                                  }}
                                   style={{
                                     width: '100%',
                                     boxSizing: 'border-box',
@@ -1431,6 +1493,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                   onClick={() => {
                                     if (modalScore === null || !hasModalDiff) return;
                                     playSound('xp');
+                                    onVoteDraftChange?.(inspectItem.id, null);
                                     onVoteItem(inspectItem.id, modalScore, modalComment.trim());
                                     setShowVoteEditor(false);
                                   }}

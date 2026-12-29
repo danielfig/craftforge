@@ -613,6 +613,12 @@ export function saveActivePlayer(playerId: PlayerId | null): void {
 
 export function loadCloudConfig(): CloudSyncConfig {
   try {
+    if (
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('local') === '1'
+    ) {
+      return { enabled: false, projectId: '', apiKey: '' };
+    }
     const raw = localStorage.getItem(STORAGE_CLOUD_KEY);
     if (!raw) {
       return { enabled: true, projectId: DEFAULT_FIREBASE_PROJECT_ID, apiKey: '' };

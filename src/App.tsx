@@ -1,6 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './styles/minecraft.css';
-import { CraftItem, ItemVote, ItemVoteSnapshot, PlayerId, PlayerProfile, RealmState } from './types';
+import {
+  ActiveTab,
+  ChestFilterMode,
+  ChestSortMode,
+  CraftItem,
+  InboxQueueFilter,
+  ItemVote,
+  ItemVoteSnapshot,
+  PlayerId,
+  PlayerProfile,
+  RealmState,
+  VoteDraft,
+  WorkspaceScreenState,
+} from './types';
+import {
+  createDefaultWorkspaceScreenState,
+  getWorkspaceDraftKey,
+  hasStudioDraftContent,
+  loadStudioDraft,
+  loadWorkspaceScreenState,
+  saveWorkspaceScreenState,
+} from './store/draftStore';
 import {
   CloudSyncConfig,
   MAX_VOTE_CHANGES,
@@ -44,12 +65,43 @@ import {
 import { AVATARS } from './assets/textures';
 import { isMuted, playSound, setMuted } from './utils/sounds';
 
-type ActiveTab = 'studio' | 'inbox' | 'chest';
-
 export default function App() {
   const [realm, setRealm] = useState<RealmState>(() => loadRealmState());
   const [activePlayerId, setActivePlayerId] = useState<PlayerId | null>(() => loadActivePlayer());
-  const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
+
+  const workspaceKey = useMemo(
+    () =>
+      activePlayerId
+        ? getWorkspaceDraftKey(realm.realmCode, realm.realmCodeHash, activePlayerId)
+        : null,
+    [realm.realmCode, realm.realmCodeHash, activePlayerId]
+  );
+
+  const [screenStateRecord, setScreenStateRecord] = useState<{
+    key: string | null;
+    state: WorkspaceScreenState;
+    hasStudioDraft: boolean;
+  }>(() => ({
+    key: workspaceKey,
+    state: workspaceKey
+      ? loadWorkspaceScreenState(workspaceKey)
+      : createDefaultWorkspaceScreenState(),
+    hasStudioDraft: workspaceKey ? hasStudioDraftContent(loadStudioDraft(workspaceKey)) : false,
+  }));
+
+  if (screenStateRecord.key !== workspaceKey) {
+    setScreenStateRecord({
+      key: workspaceKey,
+      state: workspaceKey
+        ? loadWorkspaceScreenState(workspaceKey)
+        : createDefaultWorkspaceScreenState(),
+      hasStudioDraft: workspaceKey ? hasStudioDraftContent(loadStudioDraft(workspaceKey)) : false,
+    });
+  }
+
+  const activeTab: ActiveTab = screenStateRecord.state.activeTab;
+  const hasStudioDraft: boolean = screenStateRecord.hasStudioDraft;
+
   const [muted, setMutedState] = useState<boolean>(() => isMuted());
   const [cloudConfig] = useState<CloudSyncConfig>(() => loadCloudConfig());
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => ({
@@ -106,6 +158,100 @@ export default function App() {
   useEffect(() => {
     saveActivePlayer(activePlayerId);
   }, [activePlayerId]);
+
+  // Persist per-(realm, player) screen state (active tab, filters, selections, vote drafts)
+  useEffect(() => {
+    if (screenStateRecord.key) {
+      saveWorkspaceScreenState(screenStateRecord.key, screenStateRecord.state);
+    }
+  }, [screenStateRecord.key, screenStateRecord.state]);
+
+  const setActiveTab = useCallback((tab: ActiveTab) => {
+    setScreenStateRecord((curr) =>
+      curr.state.activeTab === tab
+        ? curr
+        : {
+            ...curr,
+            state: { ...curr.state, activeTab: tab, updatedAt: Date.now() },
+          }
+    );
+  }, []);
+
+  const handleDraftStatusChange = useCallback((hasDraft: boolean) => {
+    setScreenStateRecord((curr) =>
+      curr.hasStudioDraft === hasDraft ? curr : { ...curr, hasStudioDraft: hasDraft }
+    );
+  }, []);
+
+  const handleInboxFilterChange = useCallback((filter: InboxQueueFilter) => {
+    setScreenStateRecord((curr) =>
+      curr.state.inboxFilter === filter
+        ? curr
+        : {
+            ...curr,
+            state: { ...curr.state, inboxFilter: filter, updatedAt: Date.now() },
+          }
+    );
+  }, []);
+
+  const handleInboxSelectedItemChange = useCallback((itemId: string | null) => {
+    setScreenStateRecord((curr) =>
+      curr.state.inboxSelectedItemId === itemId
+        ? curr
+        : {
+            ...curr,
+            state: { ...curr.state, inboxSelectedItemId: itemId, updatedAt: Date.now() },
+          }
+    );
+  }, []);
+
+  const handleChestFilterChange = useCallback((filter: ChestFilterMode) => {
+    setScreenStateRecord((curr) =>
+      curr.state.chestFilter === filter
+        ? curr
+        : {
+            ...curr,
+            state: { ...curr.state, chestFilter: filter, updatedAt: Date.now() },
+          }
+    );
+  }, []);
+
+  const handleChestSortChange = useCallback((sort: ChestSortMode) => {
+    setScreenStateRecord((curr) =>
+      curr.state.chestSort === sort
+        ? curr
+        : {
+            ...curr,
+            state: { ...curr.state, chestSort: sort, updatedAt: Date.now() },
+          }
+    );
+  }, []);
+
+  const handleVoteDraftChange = useCallback((itemId: string, draft: VoteDraft | null) => {
+    setScreenStateRecord((curr) => {
+      const existing = curr.state.voteDrafts[itemId];
+      if (!draft) {
+        if (!existing) return curr;
+        const nextDrafts = { ...curr.state.voteDrafts };
+        delete nextDrafts[itemId];
+        return {
+          ...curr,
+          state: { ...curr.state, voteDrafts: nextDrafts, updatedAt: Date.now() },
+        };
+      }
+      if (existing && existing.score === draft.score && existing.comment === draft.comment) {
+        return curr;
+      }
+      return {
+        ...curr,
+        state: {
+          ...curr.state,
+          voteDrafts: { ...curr.state.voteDrafts, [itemId]: draft },
+          updatedAt: Date.now(),
+        },
+      };
+    });
+  }, []);
 
   const syncNow = useCallback(
     async (configOverride?: CloudSyncConfig, realmOverride?: RealmState) => {
@@ -460,6 +606,7 @@ export default function App() {
     };
     realmRef.current = nextRealm;
     setRealm(nextRealm);
+    handleVoteDraftChange(itemId, null);
     if (cloudConfig.enabled && cloudConfig.projectId) {
       void pushRealmToCloud(cloudConfig, nextRealm).catch(() => {
         // next poll will reconcile
@@ -936,6 +1083,13 @@ export default function App() {
           box-shadow: 0 0 10px rgba(255, 215, 0, 0.85);
           animation: cf-pulse 1.5s infinite ease-in-out;
         }
+        .cf-draft-badge {
+          background: #1d5c2e;
+          color: #b8ffb8;
+          border: 2px solid #55ff55;
+          padding: 2px 6px;
+          font-size: 0.68rem;
+        }
         @keyframes cf-pulse {
           0%, 100% { transform: scale(1); }
           50% { transform: scale(1.12); }
@@ -1136,6 +1290,15 @@ export default function App() {
           }}
         >
           ⚒ Item Studio
+          {hasStudioDraft && activeTab !== 'studio' && (
+            <span
+              className="mc-badge cf-draft-badge"
+              title="Your work-in-progress item design is auto-saved"
+              aria-label="Unsaved draft preserved"
+            >
+              DRAFT
+            </span>
+          )}
         </button>
 
         <button
@@ -1170,28 +1333,45 @@ export default function App() {
       <main className="cf-main">
         {activeTab === 'studio' && (
           <ItemStudio
+            key={workspaceKey || 'guest'}
+            workspaceKey={workspaceKey || 'guest'}
             currentPlayer={currentPlayer}
             otherPlayers={otherPlayers}
             onSendItem={handleSendItem}
+            onDraftStatusChange={handleDraftStatusChange}
           />
         )}
 
         {activeTab === 'inbox' && (
           <InboxGrader
+            key={workspaceKey || 'guest'}
             items={realm.items.filter((item) => !item.hidden)}
             players={realm.players}
             currentPlayerId={activePlayerId}
             onGradeItem={handleGradeItem}
+            initialFilter={screenStateRecord.state.inboxFilter}
+            initialSelectedItemId={screenStateRecord.state.inboxSelectedItemId}
+            voteDrafts={screenStateRecord.state.voteDrafts}
+            onFilterChange={handleInboxFilterChange}
+            onSelectedItemChange={handleInboxSelectedItemChange}
+            onVoteDraftChange={handleVoteDraftChange}
           />
         )}
 
         {activeTab === 'chest' && (
           <SharedChest
+            key={workspaceKey || 'guest'}
             items={realm.items}
             players={realm.players}
             currentPlayerId={activePlayerId}
             onToggleHideItem={handleToggleHideItem}
             onVoteItem={handleGradeItem}
+            initialFilter={screenStateRecord.state.chestFilter}
+            initialSort={screenStateRecord.state.chestSort}
+            voteDrafts={screenStateRecord.state.voteDrafts}
+            onFilterChange={handleChestFilterChange}
+            onSortChange={handleChestSortChange}
+            onVoteDraftChange={handleVoteDraftChange}
           />
         )}
       </main>

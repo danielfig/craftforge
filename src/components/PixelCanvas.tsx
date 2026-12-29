@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { COLOR_PALETTES, ITEM_TEMPLATES, ItemTemplate } from '../assets/templates';
 import { renderPixelsToDataUrl } from '../assets/textures';
+import { DrawTool, PixelCanvasEditorState } from '../types';
 import { playSound } from '../utils/sounds';
 import { InlineColorPicker } from './InlineColorPicker';
 
-export type DrawTool = 'pencil' | 'eraser' | 'fill' | 'eyedropper';
+export type { DrawTool, PixelCanvasEditorState } from '../types';
 
 export interface PixelCanvasProps {
   pixels: string[];
   onChange: (nextPixels: string[]) => void;
   onTemplateSelect?: (template: ItemTemplate) => void;
+  initialEditorState?: Partial<PixelCanvasEditorState>;
+  onEditorStateChange?: (state: PixelCanvasEditorState) => void;
+  historyResetToken?: number;
 }
 
 const GRID_SIZE = 16;
@@ -96,23 +100,47 @@ function getLinePoints(x0: number, y0: number, x1: number, y1: number): [number,
   return points;
 }
 
+const VALID_TOOLS: DrawTool[] = ['pencil', 'eraser', 'fill', 'eyedropper'];
+
 export const PixelCanvas: React.FC<PixelCanvasProps> = ({
   pixels,
   onChange,
   onTemplateSelect,
+  initialEditorState,
+  onEditorStateChange,
+  historyResetToken,
 }) => {
-  const [tool, setTool] = useState<DrawTool>('pencil');
-  const [selectedPaletteIdx, setSelectedPaletteIdx] = useState<number>(0);
-  const [activeColor, setActiveColor] = useState<string>(
-    COLOR_PALETTES[0]?.colors[0] || '#4de8e8'
+  const [tool, setTool] = useState<DrawTool>(() =>
+    initialEditorState?.tool && VALID_TOOLS.includes(initialEditorState.tool)
+      ? initialEditorState.tool
+      : 'pencil'
   );
-  const [mirrorMode, setMirrorMode] = useState<boolean>(false);
-  const [showGrid, setShowGrid] = useState<boolean>(true);
+  const [selectedPaletteIdx, setSelectedPaletteIdx] = useState<number>(() => {
+    const maxIdx = Math.max(0, COLOR_PALETTES.length - 1);
+    const raw = initialEditorState?.selectedPaletteIdx;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(0, Math.min(maxIdx, Math.floor(raw)));
+    }
+    return 0;
+  });
+  const [activeColor, setActiveColor] = useState<string>(
+    () => initialEditorState?.activeColor || COLOR_PALETTES[0]?.colors[0] || '#4de8e8'
+  );
+  const [mirrorMode, setMirrorMode] = useState<boolean>(() =>
+    Boolean(initialEditorState?.mirrorMode)
+  );
+  const [showGrid, setShowGrid] = useState<boolean>(
+    () => initialEditorState?.showGrid ?? true
+  );
   const [hoverCell, setHoverCell] = useState<[number, number] | null>(null);
 
   // Undo/redo history stacks (up to 30 snapshots)
-  const [undoStack, setUndoStack] = useState<string[][]>([]);
-  const [redoStack, setRedoStack] = useState<string[][]>([]);
+  const [undoStack, setUndoStack] = useState<string[][]>(() =>
+    initialEditorState?.undoStack ? initialEditorState.undoStack.slice(-MAX_HISTORY) : []
+  );
+  const [redoStack, setRedoStack] = useState<string[][]>(() =>
+    initialEditorState?.redoStack ? initialEditorState.redoStack.slice(-MAX_HISTORY) : []
+  );
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const isDrawingRef = useRef<boolean>(false);
@@ -121,11 +149,40 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
   const workingPixelsRef = useRef<string[]>(normalizePixels(pixels));
   const lastCellRef = useRef<[number, number] | null>(null);
   const lastSoundTimeRef = useRef<number>(0);
+  const onEditorStateChangeRef = useRef(onEditorStateChange);
+  onEditorStateChangeRef.current = onEditorStateChange;
+  const prevResetTokenRef = useRef<number | undefined>(historyResetToken);
 
   // Keep workingPixelsRef in sync when parent updates pixels (e.g. reset after sending)
   useEffect(() => {
     workingPixelsRef.current = normalizePixels(pixels);
   }, [pixels]);
+
+  // Report editor state changes for draft auto-save
+  useEffect(() => {
+    onEditorStateChangeRef.current?.({
+      tool,
+      selectedPaletteIdx,
+      activeColor,
+      mirrorMode,
+      showGrid,
+      undoStack,
+      redoStack,
+    });
+  }, [tool, selectedPaletteIdx, activeColor, mirrorMode, showGrid, undoStack, redoStack]);
+
+  // Reset undo/redo stacks when parent increments historyResetToken (save/reset)
+  useEffect(() => {
+    if (historyResetToken !== undefined && historyResetToken !== prevResetTokenRef.current) {
+      prevResetTokenRef.current = historyResetToken;
+      setUndoStack([]);
+      setRedoStack([]);
+      isDrawingRef.current = false;
+      strokeChangedRef.current = false;
+      preStrokeSnapshotRef.current = null;
+      lastCellRef.current = null;
+    }
+  }, [historyResetToken]);
 
   const pushUndo = useCallback((snapshot: string[]) => {
     setUndoStack((prev) => {
