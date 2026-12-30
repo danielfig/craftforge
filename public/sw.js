@@ -1,4 +1,4 @@
-const CACHE_NAME = 'craftforge-v8';
+const CACHE_NAME = 'craftforge-v9';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -35,6 +35,27 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   // Skip Firestore / external API requests from SW cache
   if (url.hostname.includes('firestore.googleapis.com')) return;
+
+  // Network-first for HTML / navigation so new deploys activate immediately
+  const isHtmlNav =
+    request.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    url.pathname.endsWith('.html');
+
+  if (isHtmlNav) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.status === 200 && response.type === 'basic') {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(request))
+    );
+    return;
+  }
 
   event.respondWith(
     caches.match(request).then((cached) => {
