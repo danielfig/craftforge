@@ -5,6 +5,7 @@ import {
   ChestFilterMode,
   ChestSortMode,
   CraftItem,
+  CraftItemInput,
   InboxQueueFilter,
   ItemVote,
   ItemVoteSnapshot,
@@ -27,6 +28,9 @@ import {
   MAX_VOTE_CHANGES,
   PLAYER_ACCENT_COLORS,
   SyncStatus,
+  canEditItem,
+  canPublishItem,
+  canVoteOnItem,
   createStarterRealm,
   findPlayerByName,
   generateItemId,
@@ -35,6 +39,7 @@ import {
   hashPin,
   hashRealmSecret,
   isDemoItem,
+  isItemVisibleToPlayer,
   loadActivePlayer,
   loadCloudConfig,
   loadRealmState,
@@ -338,19 +343,54 @@ export default function App() {
     [realm.players, activePlayerId]
   );
 
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+
+  const editingItem = useMemo<CraftItem | null>(() => {
+    if (!editingItemId || !activePlayerId) return null;
+    return (
+      realm.items.find((i) => i.id === editingItemId && canEditItem(i, activePlayerId)) || null
+    );
+  }, [realm.items, editingItemId, activePlayerId]);
+
+  // Clear edit state on logout, player switch, or realm switch
+  useEffect(() => {
+    setEditingItemId(null);
+  }, [workspaceKey]);
+
+  // Clear edit state if the target item becomes published, missing, or no longer editable
+  useEffect(() => {
+    if (editingItemId && !editingItem) {
+      setEditingItemId(null);
+    }
+  }, [editingItemId, editingItem]);
+
   const unratedCount = useMemo(() => {
     if (!activePlayerId) return 0;
     return realm.items.filter(
-      (item) =>
-        !item.hidden &&
-        item.creatorId !== activePlayerId &&
-        !getItemVotes(item)[activePlayerId]
+      (item) => canVoteOnItem(item, activePlayerId) && !getItemVotes(item)[activePlayerId]
     ).length;
   }, [realm.items, activePlayerId]);
 
   const visibleItemCount = useMemo(
-    () => realm.items.filter((item) => !item.hidden && !isDemoItem(item)).length,
-    [realm.items]
+    () =>
+      realm.items.filter(
+        (item) =>
+          !item.hidden && !isDemoItem(item) && isItemVisibleToPlayer(item, activePlayerId)
+      ).length,
+    [realm.items, activePlayerId]
+  );
+
+  const inboxItems = useMemo(
+    () =>
+      realm.items.filter(
+        (item) => !item.hidden && isItemVisibleToPlayer(item, activePlayerId)
+      ),
+    [realm.items, activePlayerId]
+  );
+
+  const chestItems = useMemo(
+    () => realm.items.filter((item) => isItemVisibleToPlayer(item, activePlayerId)),
+    [realm.items, activePlayerId]
   );
 
   const handleLogin = async (params: {
@@ -493,6 +533,7 @@ export default function App() {
 
     setRealm(nextRealm);
     setActivePlayerId(loggedInId);
+    setEditingItemId(null);
 
     if (cloudConfig.enabled && cloudConfig.projectId) {
       try {
@@ -512,28 +553,23 @@ export default function App() {
   };
 
   const handleSendItem = (
-    draft: Omit<
-      CraftItem,
-      | 'id'
-      | 'realmCode'
-      | 'creatorId'
-      | 'recipientId'
-      | 'createdAt'
-      | 'grade'
-      | 'gradeComment'
-      | 'gradedAt'
-      | 'votes'
-    >
+    draft: CraftItemInput,
+    options?: { publish?: boolean }
   ) => {
     if (!activePlayerId) return;
     const latest = realmRef.current;
+    const now = Date.now();
+    const shouldPublish = options?.publish === true;
     const newItem: CraftItem = {
       ...draft,
       id: generateItemId(),
       realmCode: latest.realmCode,
       creatorId: activePlayerId,
       recipientId: 'all',
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
+      published: shouldPublish,
+      ...(shouldPublish ? { publishedAt: now } : {}),
       grade: null,
       votes: {},
     };
@@ -550,11 +586,95 @@ export default function App() {
     }
   };
 
+  const handleUpdateItem = (
+    itemId: string,
+    draft: CraftItemInput,
+    options?: { publish?: boolean }
+  ) => {
+    if (!activePlayerId) return;
+    const latest = realmRef.current;
+    const target = latest.items.find((item) => item.id === itemId);
+    if (!target || !canEditItem(target, activePlayerId)) {
+      setEditingItemId((curr) => (curr === itemId ? null : curr));
+      return;
+    }
+    const now = Date.now();
+    const shouldPublish = options?.publish === true;
+    const nextRealm: RealmState = {
+      ...latest,
+      items: latest.items.map((item) =>
+        item.id === itemId && canEditItem(item, activePlayerId)
+          ? {
+              ...item,
+              name: draft.name,
+              description: draft.description,
+              category: draft.category,
+              rarity: draft.rarity,
+              enchanted: draft.enchanted,
+              pixels: draft.pixels,
+              updatedAt: now,
+              ...(shouldPublish ? { published: true, publishedAt: now } : {}),
+            }
+          : item
+      ),
+    };
+    realmRef.current = nextRealm;
+    setRealm(nextRealm);
+    setEditingItemId(null);
+    if (cloudConfig.enabled && cloudConfig.projectId) {
+      void pushRealmToCloud(cloudConfig, nextRealm).catch(() => {
+        // next poll will reconcile
+      });
+    }
+  };
+
+  const handlePublishItem = (itemId: string) => {
+    if (!activePlayerId) return;
+    const latest = realmRef.current;
+    const target = latest.items.find((item) => item.id === itemId);
+    if (!target || !canPublishItem(target, activePlayerId)) return;
+    const now = Date.now();
+    const nextRealm: RealmState = {
+      ...latest,
+      items: latest.items.map((item) =>
+        item.id === itemId && canPublishItem(item, activePlayerId)
+          ? {
+              ...item,
+              published: true,
+              publishedAt: now,
+              updatedAt: now,
+            }
+          : item
+      ),
+    };
+    realmRef.current = nextRealm;
+    setRealm(nextRealm);
+    setEditingItemId((curr) => (curr === itemId ? null : curr));
+    showToast(`📢 Published "${target.name}"! Everyone in ${latest.realmCode} can now see and vote on it.`);
+    if (cloudConfig.enabled && cloudConfig.projectId) {
+      void pushRealmToCloud(cloudConfig, nextRealm).catch(() => {
+        // next poll will reconcile
+      });
+    }
+  };
+
+  const handleEditItem = (itemId: string) => {
+    if (!activePlayerId) return;
+    const target = realmRef.current.items.find((item) => item.id === itemId);
+    if (!target || !canEditItem(target, activePlayerId)) return;
+    setEditingItemId(itemId);
+    setActiveTab('studio');
+  };
+
+  const handleCancelEdit = () => {
+    setEditingItemId(null);
+  };
+
   const handleGradeItem = (itemId: string, grade: number, comment: string) => {
     if (!activePlayerId) return;
     const latest = realmRef.current;
     const target = latest.items.find((item) => item.id === itemId);
-    if (!target || target.creatorId === activePlayerId) return;
+    if (!target || !canVoteOnItem(target, activePlayerId)) return;
 
     const existingVotes = getItemVotes(target);
     const prevVote = existingVotes[activePlayerId];
@@ -657,6 +777,7 @@ export default function App() {
 
   const handleBackToTitle = () => {
     playSound('click');
+    setEditingItemId(null);
     setActivePlayerId(null);
   };
 
@@ -726,6 +847,7 @@ export default function App() {
     }
 
     setRealm(nextRealm);
+    setEditingItemId(null);
     showToast(`🏰 Created Realm "${cleanName}"!`);
     return { ok: true };
   };
@@ -762,6 +884,7 @@ export default function App() {
       : createStarterRealm(cleanName, cleanPassword);
 
     setRealm(nextRealm);
+    setEditingItemId(null);
     setActivePlayerId(null);
 
     if (cloudConfig.enabled && cloudConfig.projectId) {
@@ -1096,6 +1219,13 @@ export default function App() {
           padding: 2px 6px;
           font-size: 0.68rem;
         }
+        .cf-editing-badge {
+          background: #6b4800;
+          color: #ffe88a;
+          border: 2px solid #ffaa00;
+          padding: 2px 6px;
+          font-size: 0.68rem;
+        }
         @keyframes cf-pulse {
           0%, 100% { transform: scale(1); }
           50% { transform: scale(1.12); }
@@ -1296,14 +1426,25 @@ export default function App() {
           }}
         >
           ⚒ Item Studio
-          {hasStudioDraft && activeTab !== 'studio' && (
+          {editingItem ? (
             <span
-              className="mc-badge cf-draft-badge"
-              title="Your work-in-progress item design is auto-saved"
-              aria-label="Unsaved draft preserved"
+              className="mc-badge cf-editing-badge"
+              title={`Editing unpublished item: ${editingItem.name}`}
+              aria-label={`Editing ${editingItem.name}`}
             >
-              DRAFT
+              EDITING
             </span>
+          ) : (
+            hasStudioDraft &&
+            activeTab !== 'studio' && (
+              <span
+                className="mc-badge cf-draft-badge"
+                title="Your work-in-progress item design is auto-saved"
+                aria-label="Unsaved draft preserved"
+              >
+                DRAFT
+              </span>
+            )
           )}
         </button>
 
@@ -1344,6 +1485,9 @@ export default function App() {
             currentPlayer={currentPlayer}
             otherPlayers={otherPlayers}
             onSendItem={handleSendItem}
+            editingItem={editingItem}
+            onUpdateItem={handleUpdateItem}
+            onCancelEdit={handleCancelEdit}
             onDraftStatusChange={handleDraftStatusChange}
           />
         )}
@@ -1351,10 +1495,12 @@ export default function App() {
         {activeTab === 'inbox' && (
           <InboxGrader
             key={workspaceKey || 'guest'}
-            items={realm.items.filter((item) => !item.hidden)}
+            items={inboxItems}
             players={realm.players}
             currentPlayerId={activePlayerId}
             onGradeItem={handleGradeItem}
+            onEditItem={handleEditItem}
+            onPublishItem={handlePublishItem}
             initialFilter={screenStateRecord.state.inboxFilter}
             initialSelectedItemId={screenStateRecord.state.inboxSelectedItemId}
             voteDrafts={screenStateRecord.state.voteDrafts}
@@ -1367,11 +1513,13 @@ export default function App() {
         {activeTab === 'chest' && (
           <SharedChest
             key={workspaceKey || 'guest'}
-            items={realm.items}
+            items={chestItems}
             players={realm.players}
             currentPlayerId={activePlayerId}
             onToggleHideItem={handleToggleHideItem}
             onVoteItem={handleGradeItem}
+            onEditItem={handleEditItem}
+            onPublishItem={handlePublishItem}
             initialFilter={screenStateRecord.state.chestFilter}
             initialSort={screenStateRecord.state.chestSort}
             voteDrafts={screenStateRecord.state.voteDrafts}

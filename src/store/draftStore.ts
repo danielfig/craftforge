@@ -44,7 +44,14 @@ const VALID_RARITIES = new Set<ItemRarity>([
 const VALID_TOOLS = new Set<DrawTool>(['pencil', 'eraser', 'fill', 'eyedropper']);
 const VALID_TABS = new Set<ActiveTab>(['studio', 'inbox', 'chest']);
 const VALID_INBOX_FILTERS = new Set<InboxQueueFilter>(['unvoted', 'voted', 'mine', 'all']);
-const VALID_CHEST_FILTERS = new Set<string>(['all', 'graded', 'pending', 'needs_vote', 'hidden']);
+const VALID_CHEST_FILTERS = new Set<string>([
+  'all',
+  'graded',
+  'pending',
+  'needs_vote',
+  'unpublished',
+  'hidden',
+]);
 const VALID_CHEST_SORTS = new Set<ChestSortMode>(['newest', 'highest']);
 
 export function getWorkspaceDraftKey(

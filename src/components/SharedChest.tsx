@@ -12,11 +12,16 @@ import {
 import { AVATARS, renderPixelsToDataUrl } from '../assets/textures';
 import {
   MAX_VOTE_CHANGES,
+  canEditItem,
   canPlayerChangeVote,
+  canPublishItem,
+  canVoteOnItem,
   formatAverageScore,
   getItemAverageGrade,
   getItemVotes,
   isDemoItem,
+  isItemPublished,
+  isItemVisibleToPlayer,
 } from '../store/itemStore';
 import { playSound } from '../utils/sounds';
 
@@ -24,6 +29,8 @@ export interface SharedChestProps {
   items: CraftItem[];
   players: Record<PlayerId, PlayerProfile>;
   currentPlayerId: PlayerId;
+  onEditItem: (itemId: string) => void;
+  onPublishItem: (itemId: string) => void;
   onToggleHideItem?: (itemId: string) => void;
   onVoteItem?: (itemId: string, score: number, comment: string) => void;
   initialFilter?: ChestFilterMode;
@@ -97,6 +104,8 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   items,
   players,
   currentPlayerId,
+  onEditItem,
+  onPublishItem,
   onToggleHideItem,
   onVoteItem,
   initialFilter,
@@ -112,18 +121,42 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   const [modalScore, setModalScore] = useState<number | null>(null);
   const [modalComment, setModalComment] = useState<string>('');
   const [showVoteEditor, setShowVoteEditor] = useState<boolean>(false);
+  const [confirmCardPublishId, setConfirmCardPublishId] = useState<string | null>(null);
+  const [confirmModalPublish, setConfirmModalPublish] = useState<boolean>(false);
 
   const playerList = useMemo(() => Object.values(players), [players]);
 
-  const nonHiddenItems = useMemo(() => items.filter((i) => !i.hidden), [items]);
+  // Defense-in-depth: unpublished items are strictly visible only to their creator
+  const playerVisibleItems = useMemo(
+    () => items.filter((i) => isItemVisibleToPlayer(i, currentPlayerId)),
+    [items, currentPlayerId]
+  );
+
+  const nonHiddenItems = useMemo(
+    () => playerVisibleItems.filter((i) => !i.hidden),
+    [playerVisibleItems]
+  );
   const nonDemoItems = useMemo(
     () => nonHiddenItems.filter((i) => !isDemoItem(i)),
     [nonHiddenItems]
   );
-  const myHiddenItems = useMemo(
-    () => items.filter((i) => !isDemoItem(i) && i.hidden && i.creatorId === currentPlayerId),
-    [items, currentPlayerId]
+  const myUnpublishedItems = useMemo(
+    () => nonHiddenItems.filter((i) => !isItemPublished(i) && i.creatorId === currentPlayerId),
+    [nonHiddenItems, currentPlayerId]
   );
+  const myHiddenItems = useMemo(
+    () =>
+      playerVisibleItems.filter(
+        (i) => !isDemoItem(i) && i.hidden && i.creatorId === currentPlayerId
+      ),
+    [playerVisibleItems, currentPlayerId]
+  );
+
+  // Clear pending publish confirmations if player switches
+  useEffect(() => {
+    setConfirmCardPublishId(null);
+    setConfirmModalPublish(false);
+  }, [currentPlayerId]);
 
   // Reset filter to 'all' if hidden empties or a filtered player was removed
   useEffect(() => {
@@ -142,7 +175,9 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   // Compute top stats (excluding hidden and starter demo items) dynamically for all players
   const stats = useMemo(() => {
     const totalCrafted = nonDemoItems.length;
-    const gradedItems = nonDemoItems.filter((i) => getItemAverageGrade(i).average !== null);
+    const gradedItems = nonDemoItems.filter(
+      (i) => isItemPublished(i) && getItemAverageGrade(i).average !== null
+    );
     const gradedCount = gradedItems.length;
 
     const avgByPlayer: Record<PlayerId, string> = {};
@@ -163,18 +198,24 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     };
   }, [nonDemoItems, playerList]);
 
-  // Filter & sort items (including Neon items in vote filters)
+  // Filter & sort items (including Neon items in vote filters; unpublished never appear in vote filters)
   const visibleItems = useMemo(() => {
     let list = nonHiddenItems;
     if (filter === 'hidden') {
       list = myHiddenItems;
+    } else if (filter === 'unpublished') {
+      list = myUnpublishedItems;
     } else if (filter === 'graded') {
-      list = nonHiddenItems.filter((i) => getItemAverageGrade(i).average !== null);
+      list = nonHiddenItems.filter(
+        (i) => isItemPublished(i) && getItemAverageGrade(i).average !== null
+      );
     } else if (filter === 'pending') {
-      list = nonHiddenItems.filter((i) => getItemAverageGrade(i).average === null);
+      list = nonHiddenItems.filter(
+        (i) => isItemPublished(i) && getItemAverageGrade(i).average === null
+      );
     } else if (filter === 'needs_vote') {
       list = nonHiddenItems.filter(
-        (i) => i.creatorId !== currentPlayerId && !getItemVotes(i)[currentPlayerId]
+        (i) => canVoteOnItem(i, currentPlayerId) && !getItemVotes(i)[currentPlayerId]
       );
     } else if (filter.startsWith('player:')) {
       const targetId = filter.slice('player:'.length);
@@ -183,33 +224,44 @@ export const SharedChest: React.FC<SharedChestProps> = ({
 
     return [...list].sort((a, b) => {
       if (sort === 'highest') {
-        const ga = getItemAverageGrade(a).average ?? -1;
-        const gb = getItemAverageGrade(b).average ?? -1;
+        const ga = isItemPublished(a) ? (getItemAverageGrade(a).average ?? -1) : -2;
+        const gb = isItemPublished(b) ? (getItemAverageGrade(b).average ?? -1) : -2;
         if (gb !== ga) return gb - ga;
       }
       return b.createdAt - a.createdAt;
     });
-  }, [nonHiddenItems, nonDemoItems, myHiddenItems, filter, sort, currentPlayerId]);
+  }, [
+    nonHiddenItems,
+    nonDemoItems,
+    myHiddenItems,
+    myUnpublishedItems,
+    filter,
+    sort,
+    currentPlayerId,
+  ]);
 
-  // Render crisp pixel art URLs once per items change
+  // Render crisp pixel art URLs once per visible items change
   const pixelUrls = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const item of items) {
+    for (const item of playerVisibleItems) {
       map[item.id] = renderPixelsToDataUrl(item.pixels, 8);
     }
     return map;
-  }, [items]);
+  }, [playerVisibleItems]);
 
   const inspectItem = useMemo(
-    () => items.find((i) => i.id === inspectItemId) || null,
-    [items, inspectItemId]
+    () => playerVisibleItems.find((i) => i.id === inspectItemId) || null,
+    [playerVisibleItems, inspectItemId]
   );
 
   // Close inspection modal on Escape
   useEffect(() => {
     if (!inspectItem) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setInspectItemId(null);
+      if (e.key === 'Escape') {
+        setInspectItemId(null);
+        setConfirmModalPublish(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -217,6 +269,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
 
   const handleFilterChange = (next: ChestFilterMode) => {
     playSound('click');
+    setConfirmCardPublishId(null);
     setFilter(next);
     onFilterChange?.(next);
   };
@@ -228,14 +281,15 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   };
 
   const handleOpenInspect = (itemId: string) => {
+    const target = playerVisibleItems.find((i) => i.id === itemId);
+    if (!target) return;
     playSound('chest');
+    setConfirmModalPublish(false);
     setInspectItemId(itemId);
-    const target = items.find((i) => i.id === itemId);
-    const existingVote = target ? getItemVotes(target)[currentPlayerId] : undefined;
+    const canVote = canVoteOnItem(target, currentPlayerId);
+    const existingVote = canVote ? getItemVotes(target)[currentPlayerId] : undefined;
     const savedDraft =
-      target && target.creatorId !== currentPlayerId && canPlayerChangeVote(existingVote)
-        ? voteDrafts?.[itemId]
-        : undefined;
+      canVote && canPlayerChangeVote(existingVote) ? voteDrafts?.[itemId] : undefined;
     if (savedDraft) {
       setModalScore(savedDraft.score);
       setModalComment(savedDraft.comment);
@@ -247,7 +301,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     } else {
       setModalScore(null);
       setModalComment('');
-      setShowVoteEditor(true);
+      setShowVoteEditor(canVote);
     }
   };
 
@@ -277,6 +331,109 @@ export const SharedChest: React.FC<SharedChestProps> = ({
             grid-template-columns: repeat(5, minmax(0, 1fr));
             gap: 14px;
           }
+        }
+        .cf-chest-card:hover {
+          transform: translateY(-2px);
+        }
+        .cf-chest-card:focus-visible {
+          outline: 3px solid #55ffff;
+          outline-offset: 2px;
+        }
+        .cf-chest-card-unpublished {
+          background:
+            repeating-linear-gradient(
+              -45deg,
+              rgba(168, 85, 247, 0.08),
+              rgba(168, 85, 247, 0.08) 8px,
+              rgba(255, 170, 0, 0.05) 8px,
+              rgba(255, 170, 0, 0.05) 16px
+            ),
+            #261b33;
+          box-shadow:
+            inset 3px 3px 0 0 rgba(217, 130, 255, 0.22),
+            inset -3px -3px 0 0 #120b1a,
+            0 6px 0 0 rgba(0, 0, 0, 0.45);
+        }
+        .cf-unpublished-badge {
+          background-color: #5b1d82;
+          color: #ffe28a;
+          border: 2px solid #d982ff;
+          font-family: 'Silkscreen', monospace;
+          font-size: 0.6rem;
+          padding: 3px 6px;
+          letter-spacing: 0.03em;
+        }
+        .cf-private-badge {
+          background-color: #3a2b14;
+          color: #ffdd77;
+          border: 2px solid #e6a825;
+          font-family: 'Silkscreen', monospace;
+          font-size: 0.6rem;
+          padding: 3px 6px;
+        }
+        .cf-unpublished-card-hint {
+          width: 100%;
+          padding: 5px 7px;
+          background-color: rgba(16, 8, 28, 0.65);
+          border: 1px solid rgba(217, 130, 255, 0.4);
+          font-family: 'VT323', monospace;
+          font-size: 0.98rem;
+          line-height: 1.15;
+          color: #e9d2ff;
+          text-align: center;
+        }
+        .cf-card-actions {
+          width: 100%;
+          display: flex;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .cf-card-action-btn {
+          flex: 1 1 0;
+          min-height: 36px;
+          padding: 5px 8px;
+          font-size: 0.68rem;
+          white-space: nowrap;
+        }
+        .cf-publish-confirm-box {
+          width: 100%;
+          padding: 8px;
+          background-color: rgba(20, 12, 34, 0.92);
+          border: 2px solid #ffd700;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .cf-publish-confirm-text {
+          font-family: 'VT323', monospace;
+          font-size: 1.05rem;
+          line-height: 1.15;
+          color: #fff2b2;
+          text-align: center;
+        }
+        .cf-modal-unpublished-panel {
+          background:
+            repeating-linear-gradient(
+              -45deg,
+              rgba(168, 85, 247, 0.08),
+              rgba(168, 85, 247, 0.08) 10px,
+              rgba(255, 170, 0, 0.04) 10px,
+              rgba(255, 170, 0, 0.04) 20px
+            ),
+            rgba(38, 22, 58, 0.92);
+          border: 2px dashed #d982ff;
+          padding: 14px 16px;
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+        }
+        .cf-modal-publish-confirm {
+          background-color: rgba(18, 10, 30, 0.95);
+          border: 2px solid #ffd700;
+          padding: 12px 14px;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
         }
       `}</style>
 
@@ -416,6 +573,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
           {(
             [
               { id: 'all', label: 'All' },
+              { id: 'unpublished', label: `🔒 Unpublished (${myUnpublishedItems.length})` },
               { id: 'graded', label: 'Voted' },
               { id: 'pending', label: 'No Votes Yet' },
               { id: 'needs_vote', label: 'Needs My Vote' },
@@ -431,12 +589,21 @@ export const SharedChest: React.FC<SharedChestProps> = ({
             <button
               key={btn.id}
               type="button"
-              className={`mc-btn ${filter === btn.id ? 'mc-btn-green' : ''}`}
+              className={`mc-btn ${
+                filter === btn.id
+                  ? btn.id === 'unpublished'
+                    ? 'mc-btn-purple'
+                    : 'mc-btn-green'
+                  : ''
+              }`}
               onClick={() => handleFilterChange(btn.id)}
               style={{
                 fontSize: '0.78rem',
                 padding: '8px 14px',
                 minHeight: '44px',
+                ...(btn.id === 'unpublished' && filter !== 'unpublished' && myUnpublishedItems.length > 0
+                  ? { borderColor: '#d982ff' }
+                  : {}),
               }}
             >
               {btn.label}
@@ -521,25 +688,40 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               color: '#444444',
             }}
           >
-            No items in this chest filter yet. Head to the Item Studio to craft something awesome!
+            {filter === 'unpublished'
+              ? 'No unpublished items right now. Save a private draft in the Item Studio to edit before publishing!'
+              : 'No items in this chest filter yet. Head to the Item Studio to craft something awesome!'}
           </div>
         ) : (
           <div className="cf-chest-grid">
             {visibleItems.map((item) => {
               const demo = isDemoItem(item);
+              const published = isItemPublished(item);
+              const canEdit = canEditItem(item, currentPlayerId);
+              const canPublish = canPublishItem(item, currentPlayerId);
               const creator = demo ? undefined : getPlayerProfile(players, item.creatorId);
               const rarityColor = RARITY_COLORS[item.rarity] || '#ffffff';
               const avgInfo = getItemAverageGrade(item);
-              const isGraded = avgInfo.average !== null;
+              const isGraded = published && avgInfo.average !== null;
               const badgeStyle = isGraded ? getScoreBadgeStyle(avgInfo.average as number) : null;
-              const myVote = getItemVotes(item)[currentPlayerId];
+              const myVote = published ? getItemVotes(item)[currentPlayerId] : undefined;
+              const isConfirmingPublish = confirmCardPublishId === item.id;
 
               return (
-                <button
+                <div
                   key={item.id}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => handleOpenInspect(item.id)}
-                  className="mc-panel-dark"
+                  onKeyDown={(e) => {
+                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                      e.preventDefault();
+                      handleOpenInspect(item.id);
+                    }
+                  }}
+                  className={`mc-panel-dark cf-chest-card ${
+                    !published ? 'cf-chest-card-unpublished' : ''
+                  }`}
                   style={{
                     padding: '12px',
                     cursor: 'pointer',
@@ -548,12 +730,12 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                     flexDirection: 'column',
                     alignItems: 'center',
                     gap: '10px',
-                    border: `3px solid ${rarityColor}`,
+                    border: published ? `3px solid ${rarityColor}` : '3px dashed #d982ff',
                     position: 'relative',
                     transition: 'transform 0.1s ease',
                   }}
                 >
-                  {/* Rarity + Score or Pending Badge */}
+                  {/* Rarity + Status Badge */}
                   <div
                     style={{
                       width: '100%',
@@ -561,6 +743,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       justifyContent: 'space-between',
                       alignItems: 'center',
                       gap: '6px',
+                      flexWrap: 'wrap',
                     }}
                   >
                     <span
@@ -574,7 +757,14 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       {item.rarity}
                     </span>
 
-                    {isGraded && badgeStyle && avgInfo.average !== null ? (
+                    {!published ? (
+                      <span
+                        className="mc-badge cf-unpublished-badge"
+                        title="Private unpublished item — only visible to you"
+                      >
+                        🔒 UNPUBLISHED
+                      </span>
+                    ) : isGraded && badgeStyle && avgInfo.average !== null ? (
                       <span
                         className="mc-badge"
                         title={`Average ${formatAverageScore(avgInfo.average)}/10 from ${avgInfo.count} ${avgInfo.count === 1 ? 'vote' : 'votes'}`}
@@ -649,6 +839,86 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                     {item.name}
                   </div>
 
+                  {/* Unpublished Helper Text + Creator-Only Edit/Publish Controls */}
+                  {!published && (
+                    <>
+                      <div className="cf-unpublished-card-hint">
+                        PRIVATE — Only you can see this. Publish to share &amp; allow voting (locks
+                        editing).
+                      </div>
+
+                      {(canEdit || canPublish) &&
+                        (isConfirmingPublish && canPublish ? (
+                          <div
+                            className="cf-publish-confirm-box"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="cf-publish-confirm-text">
+                              Publish now? Everyone can see &amp; vote, and editing locks forever.
+                            </div>
+                            <div className="cf-card-actions">
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-green cf-card-action-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playSound('xp');
+                                  setConfirmCardPublishId(null);
+                                  onPublishItem(item.id);
+                                }}
+                              >
+                                ✓ Confirm Publish
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn cf-card-action-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playSound('click');
+                                  setConfirmCardPublishId(null);
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            className="cf-card-actions"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {canEdit && (
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-gold cf-card-action-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playSound('click');
+                                  setConfirmCardPublishId(null);
+                                  onEditItem(item.id);
+                                }}
+                              >
+                                ✏️ Edit
+                              </button>
+                            )}
+                            {canPublish && (
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-green cf-card-action-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playSound('click');
+                                  setConfirmCardPublishId(item.id);
+                                }}
+                              >
+                                🚀 Publish
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                    </>
+                  )}
+
                   {/* Creator Footer */}
                   <div
                     style={{
@@ -658,6 +928,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       justifyContent: 'center',
                       gap: '6px',
                       paddingTop: '4px',
+                      marginTop: 'auto',
                       borderTop: '2px solid rgba(255,255,255,0.1)',
                     }}
                   >
@@ -713,22 +984,35 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                         >
                           {creator?.name || 'Crafter'}
                         </span>
-                        {myVote && (
+                        {!published ? (
                           <span
                             style={{
-                              fontFamily: "'VT323', monospace",
-                              fontSize: '1rem',
-                              color: '#55ff55',
+                              fontFamily: "'Silkscreen', monospace",
+                              fontSize: '0.58rem',
+                              color: '#ffe28a',
                               marginLeft: 'auto',
                             }}
                           >
-                            You:{myVote.score}
+                            PRIVATE
                           </span>
+                        ) : (
+                          myVote && (
+                            <span
+                              style={{
+                                fontFamily: "'VT323', monospace",
+                                fontSize: '1rem',
+                                color: '#55ff55',
+                                marginLeft: 'auto',
+                              }}
+                            >
+                              You:{myVote.score}
+                            </span>
+                          )
                         )}
                       </>
                     )}
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
@@ -744,6 +1028,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
           onClick={() => {
             playSound('click');
             setInspectItemId(null);
+            setConfirmModalPublish(false);
           }}
           style={{
             position: 'fixed',
@@ -804,6 +1089,19 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                   {inspectItem.rarity} {inspectItem.category}
                   {inspectItem.enchanted ? ' • ✨ Enchanted' : ''}
                 </div>
+                {!isItemPublished(inspectItem) && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '6px',
+                      marginTop: '8px',
+                    }}
+                  >
+                    <span className="mc-badge cf-unpublished-badge">🔒 UNPUBLISHED</span>
+                    <span className="mc-badge cf-private-badge">PRIVATE TO YOU</span>
+                  </div>
+                )}
               </div>
 
               <button
@@ -813,6 +1111,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                 onClick={() => {
                   playSound('click');
                   setInspectItemId(null);
+                  setConfirmModalPublish(false);
                 }}
                 style={{
                   minWidth: '44px',
@@ -868,16 +1167,22 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               {inspectItem.description || 'No description written.'}
             </div>
 
-            {/* Creator & Voting Metadata */}
+            {/* Creator & Voting / Draft Metadata */}
             {(() => {
               const inspectIsDemo = isDemoItem(inspectItem);
+              const inspectPublished = isItemPublished(inspectItem);
+              const inspectCanEdit = canEditItem(inspectItem, currentPlayerId);
+              const inspectCanPublish = canPublishItem(inspectItem, currentPlayerId);
+              const inspectCanVote = canVoteOnItem(inspectItem, currentPlayerId);
               const inspectCreator = inspectIsDemo
                 ? undefined
                 : getPlayerProfile(players, inspectItem.creatorId);
-              const inspectVotes = getItemVotes(inspectItem);
-              const inspectAvg = getItemAverageGrade(inspectItem);
-              const myVote = inspectVotes[currentPlayerId];
-              const canChange = canPlayerChangeVote(myVote);
+              const inspectVotes = inspectPublished ? getItemVotes(inspectItem) : {};
+              const inspectAvg = inspectPublished
+                ? getItemAverageGrade(inspectItem)
+                : { average: null, count: 0 };
+              const myVote = inspectPublished ? inspectVotes[currentPlayerId] : undefined;
+              const canChange = inspectCanVote && canPlayerChangeVote(myVote);
               const changesLeft = myVote
                 ? Math.max(0, MAX_VOTE_CHANGES - (myVote.changesUsed ?? 0))
                 : MAX_VOTE_CHANGES;
@@ -954,11 +1259,154 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       )}
                     </div>
                     <span style={{ color: '#999999' }}>
-                      {inspectIsDemo ? 'Starter Demo' : formatDate(inspectItem.createdAt)}
+                      {inspectIsDemo
+                        ? 'Starter Demo'
+                        : !inspectPublished &&
+                            inspectItem.updatedAt &&
+                            inspectItem.updatedAt !== inspectItem.createdAt
+                          ? `Updated ${formatDate(inspectItem.updatedAt)}`
+                          : formatDate(inspectItem.createdAt)}
                     </span>
                   </div>
 
-                  {/* Votes, Average & Per-Player Breakdown Section */}
+                  {/* Unpublished Private Draft Controls OR Published Votes & Breakdown */}
+                  {!inspectPublished ? (
+                    <div className="cf-modal-unpublished-panel">
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: '8px',
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontFamily: "'Silkscreen', monospace",
+                            fontSize: '0.8rem',
+                            color: '#ffe28a',
+                          }}
+                        >
+                          🔒 UNPUBLISHED DRAFT — PRIVATE
+                        </span>
+                        <span className="mc-badge cf-private-badge">NOT OPEN FOR VOTING</span>
+                      </div>
+
+                      <p
+                        style={{
+                          margin: 0,
+                          fontFamily: "'VT323', monospace",
+                          fontSize: '1.25rem',
+                          color: '#f0dcff',
+                          lineHeight: 1.3,
+                        }}
+                      >
+                        Only you can see this item while it is unpublished. You can edit it anytime
+                        before publishing. Once published, everyone in your Realm can see and vote
+                        on it, and editing is permanently locked.
+                      </p>
+
+                      {(inspectCanEdit || inspectCanPublish) &&
+                        (confirmModalPublish && inspectCanPublish ? (
+                          <div className="cf-modal-publish-confirm">
+                            <div
+                              style={{
+                                fontFamily: "'Silkscreen', monospace",
+                                fontSize: '0.76rem',
+                                color: '#ffd700',
+                              }}
+                            >
+                              ⚠️ CONFIRM PUBLISH?
+                            </div>
+                            <p
+                              style={{
+                                margin: 0,
+                                fontFamily: "'VT323', monospace",
+                                fontSize: '1.22rem',
+                                color: '#fff3c4',
+                                lineHeight: 1.25,
+                              }}
+                            >
+                              Once you publish &ldquo;{inspectItem.name}&rdquo;, everyone in your
+                              Realm can see and vote on it, and editing will no longer be possible.
+                            </p>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-green"
+                                onClick={() => {
+                                  playSound('xp');
+                                  setConfirmModalPublish(false);
+                                  onPublishItem(inspectItem.id);
+                                }}
+                                style={{
+                                  flex: '1 1 180px',
+                                  minHeight: '46px',
+                                  fontSize: '0.78rem',
+                                }}
+                              >
+                                ✓ Confirm Publish
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn"
+                                onClick={() => {
+                                  playSound('click');
+                                  setConfirmModalPublish(false);
+                                }}
+                                style={{
+                                  flex: '0 1 auto',
+                                  minHeight: '46px',
+                                  fontSize: '0.78rem',
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                            {inspectCanEdit && (
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-gold"
+                                onClick={() => {
+                                  playSound('click');
+                                  setConfirmModalPublish(false);
+                                  setInspectItemId(null);
+                                  onEditItem(inspectItem.id);
+                                }}
+                                style={{
+                                  flex: '1 1 160px',
+                                  minHeight: '46px',
+                                  fontSize: '0.8rem',
+                                }}
+                              >
+                                ✏️ Edit Item
+                              </button>
+                            )}
+                            {inspectCanPublish && (
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-green"
+                                onClick={() => {
+                                  playSound('click');
+                                  setConfirmModalPublish(true);
+                                }}
+                                style={{
+                                  flex: '1 1 160px',
+                                  minHeight: '46px',
+                                  fontSize: '0.8rem',
+                                }}
+                              >
+                                🚀 Publish Item
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                    </div>
+                  ) : (
                   <div
                     style={{
                       borderTop: '2px solid rgba(255,255,255,0.15)',
@@ -1286,7 +1734,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                           )}
                         </div>
 
-                        {/* Inline Vote / Change Vote Once Controls (hidden for item creator) */}
+                        {/* Inline Vote / Change Vote Once Controls (hidden for item creator & unpublished items) */}
                         {inspectIsCreator ? (
                           <div
                             style={{
@@ -1301,226 +1749,229 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                             ✨ You crafted this item — viewing live stats, votes &amp; comments.
                           </div>
                         ) : (
+                          inspectCanVote &&
                           onVoteItem && (
-                          <div
-                            style={{
-                              borderTop: '2px solid rgba(255,255,255,0.12)',
-                              paddingTop: '12px',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: '10px',
-                            }}
-                          >
-                            {!canChange ? (
-                              <div
-                                style={{
-                                  textAlign: 'center',
-                                  fontFamily: "'Silkscreen', monospace",
-                                  fontSize: '0.74rem',
-                                  color: '#d580ff',
-                                  padding: '6px',
-                                }}
-                              >
-                                🔒 Your vote ({myVote?.score}/10) is locked — you already used your 1
-                                vote change.
-                              </div>
-                            ) : !showVoteEditor && myVote ? (
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  flexWrap: 'wrap',
-                                  gap: '8px',
-                                }}
-                              >
-                                <span
+                            <div
+                              style={{
+                                borderTop: '2px solid rgba(255,255,255,0.12)',
+                                paddingTop: '12px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '10px',
+                              }}
+                            >
+                              {!canChange ? (
+                                <div
                                   style={{
-                                    fontFamily: "'VT323', monospace",
-                                    fontSize: '1.2rem',
-                                    color: '#b8ffb8',
-                                  }}
-                                >
-                                  You voted {myVote.score}/10 ({changesLeft} change left)
-                                </span>
-                                <button
-                                  type="button"
-                                  className="mc-btn mc-btn-gold"
-                                  onClick={() => {
-                                    playSound('click');
-                                    setModalScore(myVote.score);
-                                    setModalComment(myVote.comment || '');
-                                    setShowVoteEditor(true);
-                                  }}
-                                  style={{
+                                    textAlign: 'center',
+                                    fontFamily: "'Silkscreen', monospace",
                                     fontSize: '0.74rem',
-                                    padding: '8px 12px',
-                                    minHeight: '40px',
+                                    color: '#d580ff',
+                                    padding: '6px',
                                   }}
                                 >
-                                  ✏️ CHANGE MY VOTE (1 LEFT)
-                                </button>
-                              </div>
-                            ) : (
-                              <>
+                                  🔒 Your vote ({myVote?.score}/10) is locked — you already used your
+                                  1 vote change.
+                                </div>
+                              ) : !showVoteEditor && myVote ? (
                                 <div
                                   style={{
                                     display: 'flex',
                                     alignItems: 'center',
                                     justifyContent: 'space-between',
                                     flexWrap: 'wrap',
-                                    gap: '6px',
+                                    gap: '8px',
                                   }}
                                 >
                                   <span
                                     style={{
-                                      fontFamily: "'Silkscreen', monospace",
-                                      fontSize: '0.74rem',
-                                      color: '#ffdd55',
+                                      fontFamily: "'VT323', monospace",
+                                      fontSize: '1.2rem',
+                                      color: '#b8ffb8',
                                     }}
                                   >
-                                    {myVote
-                                      ? '✏️ CHANGE YOUR VOTE (USES 1 CHANGE):'
-                                      : '🗳️ CAST YOUR VOTE (0–10):'}
+                                    You voted {myVote.score}/10 ({changesLeft} change left)
                                   </span>
-                                  {myVote && (
-                                    <button
-                                      type="button"
-                                      className="mc-btn"
-                                      onClick={() => {
-                                        playSound('click');
-                                        onVoteDraftChange?.(inspectItem.id, null);
-                                        setShowVoteEditor(false);
-                                      }}
+                                  <button
+                                    type="button"
+                                    className="mc-btn mc-btn-gold"
+                                    onClick={() => {
+                                      playSound('click');
+                                      setModalScore(myVote.score);
+                                      setModalComment(myVote.comment || '');
+                                      setShowVoteEditor(true);
+                                    }}
+                                    style={{
+                                      fontSize: '0.74rem',
+                                      padding: '8px 12px',
+                                      minHeight: '40px',
+                                    }}
+                                  >
+                                    ✏️ CHANGE MY VOTE (1 LEFT)
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      flexWrap: 'wrap',
+                                      gap: '6px',
+                                    }}
+                                  >
+                                    <span
                                       style={{
-                                        fontSize: '0.68rem',
-                                        padding: '4px 8px',
-                                        minHeight: '32px',
+                                        fontFamily: "'Silkscreen', monospace",
+                                        fontSize: '0.74rem',
+                                        color: '#ffdd55',
                                       }}
                                     >
-                                      Cancel
-                                    </button>
-                                  )}
-                                </div>
-
-                                <div
-                                  style={{
-                                    display: 'grid',
-                                    gridTemplateColumns: 'repeat(11, minmax(0, 1fr))',
-                                    gap: '4px',
-                                  }}
-                                >
-                                  {SCORE_OPTIONS.map((score) => {
-                                    const selected = modalScore === score;
-                                    const st = getScoreBadgeStyle(score);
-                                    return (
+                                      {myVote
+                                        ? '✏️ CHANGE YOUR VOTE (USES 1 CHANGE):'
+                                        : '🗳️ CAST YOUR VOTE (0–10):'}
+                                    </span>
+                                    {myVote && (
                                       <button
-                                        key={score}
                                         type="button"
+                                        className="mc-btn"
                                         onClick={() => {
-                                          playSound('grade');
-                                          setModalScore(score);
-                                          const isBaseline = myVote
-                                            ? score === myVote.score &&
-                                              modalComment.trim() === (myVote.comment || '').trim()
-                                            : false;
-                                          onVoteDraftChange?.(
-                                            inspectItem.id,
-                                            isBaseline
-                                              ? null
-                                              : {
-                                                  score,
-                                                  comment: modalComment,
-                                                  updatedAt: Date.now(),
-                                                }
-                                          );
+                                          playSound('click');
+                                          onVoteDraftChange?.(inspectItem.id, null);
+                                          setShowVoteEditor(false);
                                         }}
                                         style={{
-                                          minHeight: '38px',
-                                          padding: '2px',
-                                          cursor: 'pointer',
-                                          fontFamily: "'Press Start 2P', monospace",
-                                          fontSize: score === 10 ? '0.62rem' : '0.72rem',
-                                          color: selected ? '#fff' : '#ddd',
-                                          backgroundColor: selected ? st.bg : '#4a4a4a',
-                                          border: selected
-                                            ? `2px solid ${st.border}`
-                                            : '2px solid #222',
+                                          fontSize: '0.68rem',
+                                          padding: '4px 8px',
+                                          minHeight: '32px',
                                         }}
                                       >
-                                        {score}
+                                        Cancel
                                       </button>
-                                    );
-                                  })}
-                                </div>
+                                    )}
+                                  </div>
 
-                                <input
-                                  type="text"
-                                  className="mc-input"
-                                  value={modalComment}
-                                  maxLength={120}
-                                  placeholder="Optional note (e.g. Super cool!)"
-                                  onChange={(e) => {
-                                    const nextComment = e.target.value;
-                                    setModalComment(nextComment);
-                                    const isBaseline = myVote
-                                      ? modalScore === myVote.score &&
-                                        nextComment.trim() === (myVote.comment || '').trim()
-                                      : modalScore === null && nextComment.trim() === '';
-                                    onVoteDraftChange?.(
-                                      inspectItem.id,
-                                      isBaseline
-                                        ? null
-                                        : {
-                                            score: modalScore,
-                                            comment: nextComment,
-                                            updatedAt: Date.now(),
-                                          }
-                                    );
-                                  }}
-                                  style={{
-                                    width: '100%',
-                                    boxSizing: 'border-box',
-                                    padding: '8px 10px',
-                                    fontSize: '1.1rem',
-                                  }}
-                                />
+                                  <div
+                                    style={{
+                                      display: 'grid',
+                                      gridTemplateColumns: 'repeat(11, minmax(0, 1fr))',
+                                      gap: '4px',
+                                    }}
+                                  >
+                                    {SCORE_OPTIONS.map((score) => {
+                                      const selected = modalScore === score;
+                                      const st = getScoreBadgeStyle(score);
+                                      return (
+                                        <button
+                                          key={score}
+                                          type="button"
+                                          onClick={() => {
+                                            playSound('grade');
+                                            setModalScore(score);
+                                            const isBaseline = myVote
+                                              ? score === myVote.score &&
+                                                modalComment.trim() === (myVote.comment || '').trim()
+                                              : false;
+                                            onVoteDraftChange?.(
+                                              inspectItem.id,
+                                              isBaseline
+                                                ? null
+                                                : {
+                                                    score,
+                                                    comment: modalComment,
+                                                    updatedAt: Date.now(),
+                                                  }
+                                            );
+                                          }}
+                                          style={{
+                                            minHeight: '38px',
+                                            padding: '2px',
+                                            cursor: 'pointer',
+                                            fontFamily: "'Press Start 2P', monospace",
+                                            fontSize: score === 10 ? '0.62rem' : '0.72rem',
+                                            color: selected ? '#fff' : '#ddd',
+                                            backgroundColor: selected ? st.bg : '#4a4a4a',
+                                            border: selected
+                                              ? `2px solid ${st.border}`
+                                              : '2px solid #222',
+                                          }}
+                                        >
+                                          {score}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
 
-                                <button
-                                  type="button"
-                                  className={`mc-btn ${myVote ? 'mc-btn-gold' : 'mc-btn-green'}`}
-                                  disabled={!hasModalDiff}
-                                  onClick={() => {
-                                    if (modalScore === null || !hasModalDiff) return;
-                                    playSound('xp');
-                                    onVoteDraftChange?.(inspectItem.id, null);
-                                    onVoteItem(inspectItem.id, modalScore, modalComment.trim());
-                                    setShowVoteEditor(false);
-                                  }}
-                                  style={{
-                                    width: '100%',
-                                    minHeight: '46px',
-                                    fontFamily: "'Press Start 2P', monospace",
-                                    fontSize: '0.74rem',
-                                    opacity: hasModalDiff ? 1 : 0.5,
-                                    cursor: hasModalDiff ? 'pointer' : 'not-allowed',
-                                  }}
-                                >
-                                  {modalScore === null
-                                    ? 'PICK A SCORE (0–10)'
-                                    : myVote
-                                      ? hasModalDiff
-                                        ? `CONFIRM VOTE CHANGE (${modalScore}/10)`
-                                        : 'PICK A NEW SCORE OR NOTE'
-                                      : `SUBMIT VOTE (${modalScore}/10)`}
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        )
+                                  <input
+                                    type="text"
+                                    className="mc-input"
+                                    value={modalComment}
+                                    maxLength={120}
+                                    placeholder="Optional note (e.g. Super cool!)"
+                                    onChange={(e) => {
+                                      const nextComment = e.target.value;
+                                      setModalComment(nextComment);
+                                      const isBaseline = myVote
+                                        ? modalScore === myVote.score &&
+                                          nextComment.trim() === (myVote.comment || '').trim()
+                                        : modalScore === null && nextComment.trim() === '';
+                                      onVoteDraftChange?.(
+                                        inspectItem.id,
+                                        isBaseline
+                                          ? null
+                                          : {
+                                              score: modalScore,
+                                              comment: nextComment,
+                                              updatedAt: Date.now(),
+                                            }
+                                      );
+                                    }}
+                                    style={{
+                                      width: '100%',
+                                      boxSizing: 'border-box',
+                                      padding: '8px 10px',
+                                      fontSize: '1.1rem',
+                                    }}
+                                  />
+
+                                  <button
+                                    type="button"
+                                    className={`mc-btn ${myVote ? 'mc-btn-gold' : 'mc-btn-green'}`}
+                                    disabled={!hasModalDiff || !inspectCanVote}
+                                    onClick={() => {
+                                      if (!inspectCanVote || modalScore === null || !hasModalDiff)
+                                        return;
+                                      playSound('xp');
+                                      onVoteDraftChange?.(inspectItem.id, null);
+                                      onVoteItem(inspectItem.id, modalScore, modalComment.trim());
+                                      setShowVoteEditor(false);
+                                    }}
+                                    style={{
+                                      width: '100%',
+                                      minHeight: '46px',
+                                      fontFamily: "'Press Start 2P', monospace",
+                                      fontSize: '0.74rem',
+                                      opacity: hasModalDiff ? 1 : 0.5,
+                                      cursor: hasModalDiff ? 'pointer' : 'not-allowed',
+                                    }}
+                                  >
+                                    {modalScore === null
+                                      ? 'PICK A SCORE (0–10)'
+                                      : myVote
+                                        ? hasModalDiff
+                                          ? `CONFIRM VOTE CHANGE (${modalScore}/10)`
+                                          : 'PICK A NEW SCORE OR NOTE'
+                                        : `SUBMIT VOTE (${modalScore}/10)`}
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )
                         )}
                       </div>
                   </div>
+                  )}
 
                   {/* Creator-Only Hide / Unhide Action (disabled for demo items) */}
                   {onToggleHideItem && !inspectIsDemo && inspectItem.creatorId === currentPlayerId && (

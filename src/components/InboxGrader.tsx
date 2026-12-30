@@ -11,11 +11,16 @@ import {
 import { AVATARS, renderPixelsToDataUrl } from '../assets/textures';
 import {
   MAX_VOTE_CHANGES,
+  canEditItem,
   canPlayerChangeVote,
+  canPublishItem,
+  canVoteOnItem,
   formatAverageScore,
   getItemAverageGrade,
   getItemVotes,
   isDemoItem,
+  isItemPublished,
+  isItemVisibleToPlayer,
 } from '../store/itemStore';
 import { playSound } from '../utils/sounds';
 
@@ -24,6 +29,8 @@ export interface InboxGraderProps {
   players: Record<PlayerId, PlayerProfile>;
   currentPlayerId: PlayerId;
   onGradeItem: (itemId: string, grade: number, comment: string) => void;
+  onEditItem?: (itemId: string) => void;
+  onPublishItem?: (itemId: string) => void;
   initialFilter?: InboxQueueFilter;
   initialSelectedItemId?: string | null;
   voteDrafts?: Record<string, VoteDraft>;
@@ -104,6 +111,8 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   players,
   currentPlayerId,
   onGradeItem,
+  onEditItem,
+  onPublishItem,
   initialFilter,
   initialSelectedItemId,
   voteDrafts,
@@ -111,33 +120,36 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   onSelectedItemChange,
   onVoteDraftChange,
 }) => {
-  const votableItems = useMemo(
+  // Defense-in-depth: unpublished items are strictly visible only to their creator
+  const visibleQueueItems = useMemo(
     () =>
       items
-        .filter((item) => !item.hidden)
+        .filter((item) => !item.hidden && isItemVisibleToPlayer(item, currentPlayerId))
         .sort((a, b) => b.createdAt - a.createdAt),
-    [items]
+    [items, currentPlayerId]
   );
 
+  // Unpublished items NEVER enter unvoted or voted queues
   const unvotedItems = useMemo(
     () =>
-      votableItems.filter(
-        (item) => item.creatorId !== currentPlayerId && !getItemVotes(item)[currentPlayerId]
+      visibleQueueItems.filter(
+        (item) => canVoteOnItem(item, currentPlayerId) && !getItemVotes(item)[currentPlayerId]
       ),
-    [votableItems, currentPlayerId]
+    [visibleQueueItems, currentPlayerId]
   );
 
   const votedItems = useMemo(
     () =>
-      votableItems.filter(
-        (item) => item.creatorId !== currentPlayerId && Boolean(getItemVotes(item)[currentPlayerId])
+      visibleQueueItems.filter(
+        (item) =>
+          canVoteOnItem(item, currentPlayerId) && Boolean(getItemVotes(item)[currentPlayerId])
       ),
-    [votableItems, currentPlayerId]
+    [visibleQueueItems, currentPlayerId]
   );
 
   const myCreatedItems = useMemo(
-    () => votableItems.filter((item) => item.creatorId === currentPlayerId),
-    [votableItems, currentPlayerId]
+    () => visibleQueueItems.filter((item) => item.creatorId === currentPlayerId),
+    [visibleQueueItems, currentPlayerId]
   );
 
   const [queueFilter, setQueueFilter] = useState<InboxQueueFilter>(
@@ -148,24 +160,25 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   );
   const [selectedGrade, setSelectedGrade] = useState<number | null>(null);
   const [comment, setComment] = useState<string>('');
+  const [confirmPublishItemId, setConfirmPublishItemId] = useState<string | null>(null);
   const benchRef = useRef<HTMLDivElement | null>(null);
   const voteDraftsRef = useRef(voteDrafts);
   voteDraftsRef.current = voteDrafts;
 
   // If user is on 'unvoted' and finishes voting on all items, switch smoothly to 'all'
   useEffect(() => {
-    if (queueFilter === 'unvoted' && unvotedItems.length === 0 && votableItems.length > 0) {
+    if (queueFilter === 'unvoted' && unvotedItems.length === 0 && visibleQueueItems.length > 0) {
       setQueueFilter('all');
       onFilterChange?.('all');
     }
-  }, [queueFilter, unvotedItems.length, votableItems.length, onFilterChange]);
+  }, [queueFilter, unvotedItems.length, visibleQueueItems.length, onFilterChange]);
 
   const filteredItems = useMemo(() => {
     if (queueFilter === 'unvoted') return unvotedItems;
     if (queueFilter === 'voted') return votedItems;
     if (queueFilter === 'mine') return myCreatedItems;
-    return votableItems;
-  }, [queueFilter, unvotedItems, votedItems, myCreatedItems, votableItems]);
+    return visibleQueueItems;
+  }, [queueFilter, unvotedItems, votedItems, myCreatedItems, visibleQueueItems]);
 
   // Auto-select first item in current filtered list
   useEffect(() => {
@@ -189,13 +202,24 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     [filteredItems, selectedItemId]
   );
 
+  // Reset publish confirmation whenever selected item or active player changes
+  useEffect(() => {
+    setConfirmPublishItemId(null);
+  }, [selectedItem?.id, currentPlayerId]);
+
+  const isSelectedPublished = Boolean(selectedItem && isItemPublished(selectedItem));
   const selectedVotes = useMemo(
-    () => (selectedItem ? getItemVotes(selectedItem) : {}),
-    [selectedItem]
+    () => (selectedItem && isSelectedPublished ? getItemVotes(selectedItem) : {}),
+    [selectedItem, isSelectedPublished]
   );
   const isSelectedCreator = Boolean(selectedItem && selectedItem.creatorId === currentPlayerId);
-  const myExistingVote = selectedVotes[currentPlayerId];
-  const canVoteOrChange = !isSelectedCreator && canPlayerChangeVote(myExistingVote);
+  const canVoteSelected = Boolean(selectedItem && canVoteOnItem(selectedItem, currentPlayerId));
+  const canEditSelected = Boolean(selectedItem && canEditItem(selectedItem, currentPlayerId));
+  const canPublishSelected = Boolean(
+    selectedItem && canPublishItem(selectedItem, currentPlayerId)
+  );
+  const myExistingVote = isSelectedPublished ? selectedVotes[currentPlayerId] : undefined;
+  const canVoteOrChange = canVoteSelected && canPlayerChangeVote(myExistingVote);
   const changesRemaining = myExistingVote
     ? Math.max(0, MAX_VOTE_CHANGES - (myExistingVote.changesUsed ?? 0))
     : MAX_VOTE_CHANGES;
@@ -222,7 +246,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
 
   // Sync draft score/comment when switching selected item or when current player's saved vote changes
   useEffect(() => {
-    if (!selectedItem) {
+    if (!selectedItem || !isSelectedPublished) {
       setSelectedGrade(null);
       setComment('');
       return;
@@ -241,6 +265,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     }
   }, [
     selectedItem?.id,
+    isSelectedPublished,
     currentPlayerId,
     myExistingVote?.score,
     myExistingVote?.comment,
@@ -248,19 +273,20 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     canVoteOrChange,
   ]);
 
-  // Render pixel art data URLs for all votable items
+  // Render pixel art data URLs for all visible items
   const previewUrls = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const item of votableItems) {
+    for (const item of visibleQueueItems) {
       map[item.id] = renderPixelsToDataUrl(item.pixels, 8);
     }
     return map;
-  }, [votableItems]);
+  }, [visibleQueueItems]);
 
   const allPlayerList = useMemo(() => Object.values(players), [players]);
 
   const handleSelectItem = (itemId: string) => {
     playSound('chest');
+    setConfirmPublishItemId(null);
     setSelectedItemId(itemId);
     onSelectedItemChange?.(itemId);
     if (window.innerWidth < 900 && benchRef.current) {
@@ -269,7 +295,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   };
 
   const handlePickScore = (score: number) => {
-    if (!canVoteOrChange || !selectedItem) return;
+    if (!canVoteOrChange || !canVoteSelected || !selectedItem || !isSelectedPublished) return;
     playSound('grade');
     setSelectedGrade(score);
     syncVoteDraft(selectedItem.id, score, comment);
@@ -284,20 +310,31 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
 
   const canSubmit =
     Boolean(selectedItem) &&
+    isSelectedPublished &&
+    canVoteSelected &&
     selectedGrade !== null &&
     canVoteOrChange &&
     hasChangedFromExisting;
 
   const handleSubmit = () => {
-    if (!selectedItem || selectedGrade === null || !canSubmit) return;
+    if (
+      !selectedItem ||
+      !isSelectedPublished ||
+      !canVoteSelected ||
+      selectedGrade === null ||
+      !canSubmit
+    ) {
+      return;
+    }
     playSound('xp');
     onVoteDraftChange?.(selectedItem.id, null);
     onGradeItem(selectedItem.id, selectedGrade, comment.trim());
   };
 
-  const selectedAvgInfo = selectedItem
-    ? getItemAverageGrade(selectedItem)
-    : { average: null, count: 0 };
+  const selectedAvgInfo =
+    selectedItem && isSelectedPublished
+      ? getItemAverageGrade(selectedItem)
+      : { average: null, count: 0 };
 
   const selectedScoreExtremes = useMemo(() => {
     const scores = Object.values(selectedVotes).map((v) => v.score);
@@ -327,6 +364,57 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(48px, 1fr));
           gap: 6px;
+        }
+        .cf-inbox-card-unpublished {
+          background:
+            repeating-linear-gradient(
+              -45deg,
+              rgba(168, 85, 247, 0.08),
+              rgba(168, 85, 247, 0.08) 8px,
+              rgba(255, 170, 0, 0.04) 8px,
+              rgba(255, 170, 0, 0.04) 16px
+            ),
+            #261b33;
+        }
+        .cf-inbox-unpublished-badge {
+          background-color: #5b1d82;
+          color: #ffe28a;
+          border: 1px solid #d982ff;
+          font-family: 'Silkscreen', monospace;
+          font-size: 0.62rem;
+          padding: 2px 6px;
+        }
+        .cf-inbox-private-badge {
+          background-color: #3a2b14;
+          color: #ffdd77;
+          border: 1px solid #e6a825;
+          font-family: 'Silkscreen', monospace;
+          font-size: 0.62rem;
+          padding: 2px 6px;
+        }
+        .cf-inbox-unpublished-panel {
+          background:
+            repeating-linear-gradient(
+              -45deg,
+              rgba(168, 85, 247, 0.1),
+              rgba(168, 85, 247, 0.1) 10px,
+              rgba(255, 170, 0, 0.05) 10px,
+              rgba(255, 170, 0, 0.05) 20px
+            ),
+            #241833;
+          border: 3px dashed #d982ff;
+          padding: 16px 18px;
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+        }
+        .cf-inbox-publish-confirm {
+          background-color: rgba(16, 10, 26, 0.94);
+          border: 2px solid #ffd700;
+          padding: 14px 16px;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
         }
         @media (min-width: 900px) {
           .cf-inbox-split {
@@ -401,7 +489,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
       </div>
 
       {/* Empty State when no crafted items exist yet */}
-      {votableItems.length === 0 ? (
+      {visibleQueueItems.length === 0 ? (
         <div
           className="mc-panel"
           style={{
@@ -460,7 +548,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   { id: 'unvoted', label: `Needs Vote (${unvotedItems.length})` },
                   { id: 'voted', label: `My Votes (${votedItems.length})` },
                   { id: 'mine', label: `My Items (${myCreatedItems.length})` },
-                  { id: 'all', label: `All (${votableItems.length})` },
+                  { id: 'all', label: `All (${visibleQueueItems.length})` },
                 ] as { id: InboxQueueFilter; label: string }[]
               ).map((tab) => (
                 <button
@@ -469,6 +557,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   className={`mc-btn ${queueFilter === tab.id ? 'mc-btn-gold' : ''}`}
                   onClick={() => {
                     playSound('click');
+                    setConfirmPublishItemId(null);
                     setQueueFilter(tab.id);
                     onFilterChange?.(tab.id);
                   }}
@@ -496,19 +585,22 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                 }}
               >
                 {queueFilter === 'unvoted'
-                  ? 'You voted on every item! Switch to "My Votes" or "All" to view results or change a vote once.'
+                  ? 'You voted on every published item! Switch to "My Votes" or "All" to view results or change a vote once.'
                   : 'No items in this view yet.'}
               </div>
             ) : (
               <div className="cf-inbox-list">
                 {filteredItems.map((item) => {
+                  const published = isItemPublished(item);
                   const creator = getPlayerProfile(players, item.creatorId);
                   const creatorAvatar = creator ? getAvatarUrl(creator.avatarId) : '';
                   const rarityColor = RARITY_COLORS[item.rarity] || '#ffffff';
                   const isActive = selectedItem?.id === item.id;
-                  const itemVotes = getItemVotes(item);
-                  const myVote = itemVotes[currentPlayerId];
-                  const avgInfo = getItemAverageGrade(item);
+                  const itemVotes = published ? getItemVotes(item) : {};
+                  const myVote = published ? itemVotes[currentPlayerId] : undefined;
+                  const avgInfo = published
+                    ? getItemAverageGrade(item)
+                    : { average: null, count: 0 };
                   const isLocked = myVote && !canPlayerChangeVote(myVote);
 
                   return (
@@ -516,7 +608,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                       key={item.id}
                       type="button"
                       onClick={() => handleSelectItem(item.id)}
-                      className="mc-panel-dark"
+                      className={`mc-panel-dark ${!published ? 'cf-inbox-card-unpublished' : ''}`}
                       style={{
                         padding: '14px',
                         cursor: 'pointer',
@@ -526,13 +618,19 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                         gap: '10px',
                         border: isActive
                           ? '3px solid #ffd700'
-                          : myVote
-                            ? '3px solid #3c6e3c'
-                            : '3px solid #7d6218',
+                          : !published
+                            ? '3px dashed #d982ff'
+                            : myVote
+                              ? '3px solid #3c6e3c'
+                              : '3px solid #7d6218',
                         boxShadow: isActive
                           ? '0 0 20px rgba(255, 215, 0, 0.4), inset 0 0 12px rgba(255, 215, 0, 0.16)'
                           : '0 0 10px rgba(0, 0, 0, 0.25)',
-                        backgroundColor: isActive ? '#2d2619' : undefined,
+                        backgroundColor: isActive
+                          ? !published
+                            ? '#352246'
+                            : '#2d2619'
+                          : undefined,
                         transition: 'transform 0.1s ease, border-color 0.12s ease',
                       }}
                     >
@@ -602,7 +700,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                         </span>
                       </div>
 
-                      {/* Middle: Pixel Art Slot + Title & Vote Summary */}
+                      {/* Middle: Pixel Art Slot + Title & Status Summary */}
                       <div
                         style={{
                           display: 'flex',
@@ -659,72 +757,83 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                               marginBottom: '4px',
                             }}
                           >
-                            {avgInfo.average !== null ? (
-                              <span
-                                className="mc-badge"
-                                style={{
-                                  fontSize: '0.62rem',
-                                  backgroundColor: '#1f3b4d',
-                                  color: '#55ffff',
-                                  border: '1px solid #55ffff',
-                                  padding: '2px 6px',
-                                }}
-                              >
-                                AVG {formatAverageScore(avgInfo.average)}/10 ({avgInfo.count})
-                              </span>
+                            {!published ? (
+                              <>
+                                <span className="mc-badge cf-inbox-unpublished-badge">
+                                  🔒 UNPUBLISHED
+                                </span>
+                                <span className="mc-badge cf-inbox-private-badge">PRIVATE</span>
+                              </>
                             ) : (
-                              <span
-                                className="mc-badge"
-                                style={{
-                                  fontSize: '0.62rem',
-                                  backgroundColor: '#3a3a4a',
-                                  color: '#ccc',
-                                  padding: '2px 6px',
-                                }}
-                              >
-                                NO VOTES YET
-                              </span>
-                            )}
+                              <>
+                                {avgInfo.average !== null ? (
+                                  <span
+                                    className="mc-badge"
+                                    style={{
+                                      fontSize: '0.62rem',
+                                      backgroundColor: '#1f3b4d',
+                                      color: '#55ffff',
+                                      border: '1px solid #55ffff',
+                                      padding: '2px 6px',
+                                    }}
+                                  >
+                                    AVG {formatAverageScore(avgInfo.average)}/10 ({avgInfo.count})
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="mc-badge"
+                                    style={{
+                                      fontSize: '0.62rem',
+                                      backgroundColor: '#3a3a4a',
+                                      color: '#ccc',
+                                      padding: '2px 6px',
+                                    }}
+                                  >
+                                    NO VOTES YET
+                                  </span>
+                                )}
 
-                            {item.creatorId === currentPlayerId ? (
-                              <span
-                                className="mc-badge"
-                                style={{
-                                  fontSize: '0.62rem',
-                                  backgroundColor: '#22384f',
-                                  color: '#7cd4ff',
-                                  border: '1px solid #55b4ff',
-                                  padding: '2px 6px',
-                                }}
-                              >
-                                📊 YOUR ITEM
-                              </span>
-                            ) : myVote ? (
-                              <span
-                                className="mc-badge"
-                                style={{
-                                  fontSize: '0.62rem',
-                                  backgroundColor: isLocked ? '#3d2240' : '#18471e',
-                                  color: isLocked ? '#e6a8ff' : '#80ff80',
-                                  border: `1px solid ${isLocked ? '#b866d6' : '#55ff55'}`,
-                                  padding: '2px 6px',
-                                }}
-                              >
-                                {isLocked ? '🔒 ' : '✓ '}YOU: {myVote.score}/10
-                              </span>
-                            ) : (
-                              <span
-                                className="mc-badge"
-                                style={{
-                                  fontSize: '0.62rem',
-                                  backgroundColor: '#5c4a12',
-                                  color: '#ffdd55',
-                                  border: '1px solid #d4a017',
-                                  padding: '2px 6px',
-                                }}
-                              >
-                                VOTE NOW
-                              </span>
+                                {item.creatorId === currentPlayerId ? (
+                                  <span
+                                    className="mc-badge"
+                                    style={{
+                                      fontSize: '0.62rem',
+                                      backgroundColor: '#22384f',
+                                      color: '#7cd4ff',
+                                      border: '1px solid #55b4ff',
+                                      padding: '2px 6px',
+                                    }}
+                                  >
+                                    📊 YOUR ITEM
+                                  </span>
+                                ) : myVote ? (
+                                  <span
+                                    className="mc-badge"
+                                    style={{
+                                      fontSize: '0.62rem',
+                                      backgroundColor: isLocked ? '#3d2240' : '#18471e',
+                                      color: isLocked ? '#e6a8ff' : '#80ff80',
+                                      border: `1px solid ${isLocked ? '#b866d6' : '#55ff55'}`,
+                                      padding: '2px 6px',
+                                    }}
+                                  >
+                                    {isLocked ? '🔒 ' : '✓ '}YOU: {myVote.score}/10
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="mc-badge"
+                                    style={{
+                                      fontSize: '0.62rem',
+                                      backgroundColor: '#5c4a12',
+                                      color: '#ffdd55',
+                                      border: '1px solid #d4a017',
+                                      padding: '2px 6px',
+                                    }}
+                                  >
+                                    VOTE NOW
+                                  </span>
+                                )}
+                              </>
                             )}
                           </div>
                           <p
@@ -784,7 +893,11 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                     color: '#2b2b2b',
                   }}
                 >
-                  {isSelectedCreator ? '📊 YOUR ITEM STATS' : '0–10 VOTING BENCH'}
+                  {!isSelectedPublished
+                    ? '🔒 UNPUBLISHED DRAFT'
+                    : isSelectedCreator
+                      ? '📊 YOUR ITEM STATS'
+                      : '0–10 VOTING BENCH'}
                 </h3>
                 <span
                   style={{
@@ -863,6 +976,19 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                     {selectedItem.rarity} {selectedItem.category}
                     {selectedItem.enchanted ? ' • ✨ Enchanted' : ''}
                   </div>
+                  {!isSelectedPublished && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: '6px',
+                        marginBottom: '8px',
+                      }}
+                    >
+                      <span className="mc-badge cf-inbox-unpublished-badge">🔒 UNPUBLISHED</span>
+                      <span className="mc-badge cf-inbox-private-badge">PRIVATE TO YOU</span>
+                    </div>
+                  )}
                   <div
                     style={{
                       fontFamily: "'VT323', monospace",
@@ -917,14 +1043,155 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                 </div>
               </div>
 
-              {isSelectedCreator ? (
-                /* Creator Stats Dashboard (creators cannot vote on their own items) */
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {!isSelectedPublished ? (
+                /* Unpublished Private Draft Panel (no voting controls; creator can Edit or Publish) */
+                <div className="cf-inbox-unpublished-panel">
                   <div
-                    className="mc-panel-dark"
                     style={{
-                      padding: '10px 14px',
-                      border: '2px solid #55b4ff',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: '8px',
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontFamily: "'Silkscreen', monospace",
+                        fontSize: '0.82rem',
+                        color: '#ffe28a',
+                      }}
+                    >
+                      🔒 UNPUBLISHED — PRIVATE DRAFT
+                    </span>
+                    <span className="mc-badge cf-inbox-private-badge">NOT OPEN FOR VOTING</span>
+                  </div>
+
+                  <p
+                    style={{
+                      margin: 0,
+                      fontFamily: "'VT323', monospace",
+                      fontSize: '1.3rem',
+                      color: '#f0dcff',
+                      lineHeight: 1.3,
+                    }}
+                  >
+                    Only you can see this item right now, and it is not open for voting yet. You can
+                    edit it as much as you want while it is unpublished. Once you publish it,
+                    everyone in your Realm can see and vote on it, and editing will be permanently
+                    locked.
+                  </p>
+
+                  {((canEditSelected && onEditItem) || (canPublishSelected && onPublishItem)) &&
+                    (confirmPublishItemId === selectedItem.id &&
+                    canPublishSelected &&
+                    onPublishItem ? (
+                      <div className="cf-inbox-publish-confirm">
+                        <div
+                          style={{
+                            fontFamily: "'Silkscreen', monospace",
+                            fontSize: '0.78rem',
+                            color: '#ffd700',
+                          }}
+                        >
+                          ⚠️ CONFIRM PUBLISH?
+                        </div>
+                        <p
+                          style={{
+                            margin: 0,
+                            fontFamily: "'VT323', monospace",
+                            fontSize: '1.25rem',
+                            color: '#fff3c4',
+                            lineHeight: 1.25,
+                          }}
+                        >
+                          Once you publish &ldquo;{selectedItem.name}&rdquo;, everyone in your Realm
+                          can see and vote on it, and editing is no longer possible.
+                        </p>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                          <button
+                            type="button"
+                            className="mc-btn mc-btn-green"
+                            onClick={() => {
+                              playSound('xp');
+                              setConfirmPublishItemId(null);
+                              onPublishItem(selectedItem.id);
+                            }}
+                            style={{
+                              flex: '1 1 180px',
+                              minHeight: '48px',
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            ✓ Confirm Publish
+                          </button>
+                          <button
+                            type="button"
+                            className="mc-btn"
+                            onClick={() => {
+                              playSound('click');
+                              setConfirmPublishItemId(null);
+                            }}
+                            style={{
+                              flex: '0 1 auto',
+                              minHeight: '48px',
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                        {canEditSelected && onEditItem && (
+                          <button
+                            type="button"
+                            className="mc-btn mc-btn-gold"
+                            onClick={() => {
+                              playSound('click');
+                              setConfirmPublishItemId(null);
+                              onEditItem(selectedItem.id);
+                            }}
+                            style={{
+                              flex: '1 1 180px',
+                              minHeight: '48px',
+                              fontSize: '0.82rem',
+                            }}
+                          >
+                            ✏️ Edit Item
+                          </button>
+                        )}
+                        {canPublishSelected && onPublishItem && (
+                          <button
+                            type="button"
+                            className="mc-btn mc-btn-green"
+                            onClick={() => {
+                              playSound('click');
+                              setConfirmPublishItemId(selectedItem.id);
+                            }}
+                            style={{
+                              flex: '1 1 180px',
+                              minHeight: '48px',
+                              fontSize: '0.82rem',
+                            }}
+                          >
+                            🚀 Publish Item
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              ) : (
+                <>
+                  {isSelectedCreator ? (
+                    /* Creator Stats Dashboard (creators cannot vote on their own items) */
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      <div
+                        className="mc-panel-dark"
+                        style={{
+                          padding: '10px 14px',
+                          border: '2px solid #55b4ff',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
@@ -1649,6 +1916,8 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   })()}
                 </div>
               </div>
+                </>
+              )}
             </div>
           )}
         </div>

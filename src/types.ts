@@ -60,7 +60,26 @@ export interface CraftItem {
   hidden?: boolean;
   hiddenUpdatedAt?: number;
   isDemo?: boolean;
+  published?: boolean; // undefined treated as true for backward compatibility with existing items; false = private unpublished item
+  publishedAt?: number;
+  updatedAt?: number;
 }
+
+export type CraftItemInput = Omit<
+  CraftItem,
+  | 'id'
+  | 'realmCode'
+  | 'creatorId'
+  | 'recipientId'
+  | 'createdAt'
+  | 'grade'
+  | 'gradeComment'
+  | 'gradedAt'
+  | 'votes'
+  | 'published'
+  | 'publishedAt'
+  | 'updatedAt'
+>;
 
 export interface RealmState {
   realmCode: string; // Realm Name (continuous 3-20 char string, e.g. DRAGONKEEP)
@@ -78,6 +97,7 @@ export type ChestFilterMode =
   | 'graded'
   | 'pending'
   | 'needs_vote'
+  | 'unpublished'
   | 'hidden'
   | `player:${PlayerId}`;
 export type ChestSortMode = 'newest' | 'highest';

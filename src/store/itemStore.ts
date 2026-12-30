@@ -249,6 +249,41 @@ export function isDemoItem(
   return Boolean(item.isDemo || item.creatorId === 'neon' || STARTER_DEMO_IDS.has(item.id));
 }
 
+export function isItemPublished(
+  item: Pick<CraftItem, 'id' | 'isDemo' | 'creatorId' | 'published'>
+): boolean {
+  return isDemoItem(item) || item.published !== false;
+}
+
+export function isItemVisibleToPlayer(
+  item: CraftItem,
+  playerId: PlayerId | null
+): boolean {
+  if (isItemPublished(item)) return true;
+  return Boolean(playerId && item.creatorId === playerId);
+}
+
+export function canEditItem(
+  item: CraftItem,
+  playerId: PlayerId | null
+): boolean {
+  return !isDemoItem(item) && !isItemPublished(item) && Boolean(playerId && item.creatorId === playerId);
+}
+
+export function canPublishItem(
+  item: CraftItem,
+  playerId: PlayerId | null
+): boolean {
+  return !isDemoItem(item) && !isItemPublished(item) && Boolean(playerId && item.creatorId === playerId);
+}
+
+export function canVoteOnItem(
+  item: CraftItem,
+  playerId: PlayerId | null
+): boolean {
+  return isItemPublished(item) && !item.hidden && Boolean(playerId && item.creatorId !== playerId);
+}
+
 export function createStarterDemoItems(realmCode = 'FAMILY-CRAFT'): CraftItem[] {
   // Fixed older timestamps so player-crafted items always sort above starter demos
   const baseTime = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -269,6 +304,7 @@ export function createStarterDemoItems(realmCode = 'FAMILY-CRAFT'): CraftItem[] 
       grade: null,
       hidden: false,
       isDemo: true,
+      published: true,
     },
     {
       id: 'starter-magma-apple',
@@ -286,6 +322,7 @@ export function createStarterDemoItems(realmCode = 'FAMILY-CRAFT'): CraftItem[] 
       grade: null,
       hidden: false,
       isDemo: true,
+      published: true,
     },
   ];
 }
@@ -717,21 +754,57 @@ export function mergeRealmStates(local: RealmState, remote: RealmState): RealmSt
           ? Math.max(...voteList.map((v) => v.votedAt || 0))
           : undefined;
 
-      const winner = rItem.createdAt > existing.createdAt ? rItem : existing;
+      const localPublished = isItemPublished(existing);
+      const remotePublished = isItemPublished(rItem);
+      const mergedPublished = localPublished || remotePublished;
+
+      let winner: CraftItem;
+      let mergedUpdatedAt: number | undefined;
+      if (localPublished && !remotePublished) {
+        winner = existing;
+        mergedUpdatedAt = existing.updatedAt;
+      } else if (!localPublished && remotePublished) {
+        winner = rItem;
+        mergedUpdatedAt = rItem.updatedAt;
+      } else if (localPublished && remotePublished) {
+        const eTs = existing.publishedAt || existing.updatedAt || existing.createdAt;
+        const rTs = rItem.publishedAt || rItem.updatedAt || rItem.createdAt;
+        winner = rTs > eTs ? rItem : existing;
+        mergedUpdatedAt = Math.max(existing.updatedAt || 0, rItem.updatedAt || 0) || undefined;
+      } else {
+        // Both unpublished: pick the newer edit so creator changes sync cleanly across devices
+        const eEditTs = existing.updatedAt || existing.createdAt;
+        const rEditTs = rItem.updatedAt || rItem.createdAt;
+        winner = rEditTs > eEditTs ? rItem : existing;
+        mergedUpdatedAt =
+          winner.updatedAt ?? (Math.max(existing.updatedAt || 0, rItem.updatedAt || 0) || undefined);
+      }
+
+      const mergedPublishedAt = mergedPublished
+        ? winner.publishedAt ?? existing.publishedAt ?? rItem.publishedAt
+        : undefined;
 
       // Independently merge hidden state using the latest hiddenUpdatedAt timestamp
       const eHideTs = existing.hiddenUpdatedAt || 0;
       const rHideTs = rItem.hiddenUpdatedAt || 0;
       const hiddenSource = rHideTs > eHideTs ? rItem : eHideTs > rHideTs ? existing : winner;
 
-      byId.set(rItem.id, {
+      const mergedItem: CraftItem = {
         ...winner,
+        published: mergedPublished,
+        ...(mergedPublishedAt !== undefined ? { publishedAt: mergedPublishedAt } : {}),
+        ...(mergedUpdatedAt !== undefined ? { updatedAt: mergedUpdatedAt } : {}),
         votes: mergedVotes,
         grade: mergedAverage,
         gradedAt: latestVoteAt ?? winner.gradedAt,
         hidden: Boolean(hiddenSource.hidden),
         hiddenUpdatedAt: Math.max(eHideTs, rHideTs) || undefined,
-      });
+      };
+      if (!mergedPublished) {
+        delete mergedItem.publishedAt;
+      }
+
+      byId.set(rItem.id, mergedItem);
     }
   }
 
