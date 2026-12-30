@@ -181,20 +181,37 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     const gradedCount = gradedItems.length;
 
     const avgByPlayer: Record<PlayerId, string> = {};
+    const numericAvgByPlayer: Record<PlayerId, number | null> = {};
     for (const p of playerList) {
       const pGraded = gradedItems.filter((i) => i.creatorId === p.id);
       if (pGraded.length === 0) {
         avgByPlayer[p.id] = '—';
+        numericAvgByPlayer[p.id] = null;
       } else {
         const sum = pGraded.reduce((acc, i) => acc + (getItemAverageGrade(i).average ?? 0), 0);
-        avgByPlayer[p.id] = (sum / pGraded.length).toFixed(1);
+        const avg = sum / pGraded.length;
+        numericAvgByPlayer[p.id] = avg;
+        avgByPlayer[p.id] = avg.toFixed(1);
       }
     }
+
+    const sortedPlayers = [...playerList].sort((a, b) => {
+      const avgA = numericAvgByPlayer[a.id] ?? null;
+      const avgB = numericAvgByPlayer[b.id] ?? null;
+      if (avgA === null && avgB === null) {
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      }
+      if (avgA === null) return 1;
+      if (avgB === null) return -1;
+      if (Math.abs(avgB - avgA) > 1e-9) return avgB - avgA;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+    });
 
     return {
       totalCrafted,
       gradedCount,
       avgByPlayer,
+      sortedPlayers,
     };
   }, [nonDemoItems, playerList]);
 
@@ -506,8 +523,8 @@ export const SharedChest: React.FC<SharedChestProps> = ({
           </div>
         </div>
 
-        {/* Dynamic Player Averages */}
-        {playerList.map((player, idx) => {
+        {/* Dynamic Player Averages (sorted highest to lowest average score) */}
+        {stats.sortedPlayers.map((player, idx) => {
           const avg = stats.avgByPlayer[player.id] ?? '—';
           const scoreColor = PLAYER_STAT_COLORS[idx % PLAYER_STAT_COLORS.length];
           return (
@@ -577,7 +594,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               { id: 'graded', label: 'Voted' },
               { id: 'pending', label: 'No Votes Yet' },
               { id: 'needs_vote', label: 'Needs My Vote' },
-              ...playerList.map((p) => ({
+              ...stats.sortedPlayers.map((p) => ({
                 id: `player:${p.id}` as ChestFilterMode,
                 label: `By ${p.name}`,
               })),
