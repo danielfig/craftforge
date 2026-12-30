@@ -87,6 +87,8 @@ export interface RealmState {
   realmCodeHash?: string; // Deterministic hash of Realm Name + Realm Code stored in Firestore
   players: Record<PlayerId, PlayerProfile>;
   items: CraftItem[];
+  deletedPlayerIds?: PlayerId[]; // Tombstones preventing stale clients from resurrecting deleted players
+  deletedItemIds?: string[]; // Tombstones preventing stale clients from resurrecting deleted items
 }
 
 export type ActiveTab = 'studio' | 'inbox' | 'chest';

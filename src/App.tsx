@@ -170,6 +170,13 @@ export default function App() {
     saveActivePlayer(activePlayerId);
   }, [activePlayerId]);
 
+  // Clear active player if deleted/tombstoned via cloud sync
+  useEffect(() => {
+    if (activePlayerId && realm.deletedPlayerIds?.includes(activePlayerId)) {
+      setActivePlayerId(null);
+    }
+  }, [activePlayerId, realm.deletedPlayerIds]);
+
   // Persist per-(realm, player) screen state (active tab, filters, selections, vote drafts)
   useEffect(() => {
     if (screenStateRecord.key) {

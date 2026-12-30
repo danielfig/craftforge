@@ -579,6 +579,85 @@ function normalizePlayersMap(
   return result;
 }
 
+function normalizeTombstoneIds(ids: unknown): string[] {
+  if (!Array.isArray(ids)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.sort();
+}
+
+export function applyRealmTombstones(state: RealmState): RealmState {
+  const deletedPlayerIds = normalizeTombstoneIds(state.deletedPlayerIds);
+  const deletedItemIds = normalizeTombstoneIds(state.deletedItemIds);
+  const deletedPlayers = new Set(deletedPlayerIds);
+  const deletedItems = new Set(deletedItemIds);
+
+  const players: Record<PlayerId, PlayerProfile> = {};
+  for (const [id, profile] of Object.entries(state.players || {})) {
+    if (deletedPlayers.has(id) || deletedPlayers.has(profile.id)) continue;
+    players[id] = profile;
+  }
+
+  const items: CraftItem[] = [];
+  for (const item of state.items || []) {
+    if (deletedItems.has(item.id)) continue;
+    if (!isDemoItem(item) && deletedPlayers.has(item.creatorId)) continue;
+
+    if (deletedPlayers.size > 0) {
+      const votes = getItemVotes(item);
+      let voteRemoved = false;
+      for (const pid of Object.keys(votes)) {
+        if (deletedPlayers.has(pid)) {
+          delete votes[pid];
+          voteRemoved = true;
+        }
+      }
+      if (voteRemoved) {
+        const voteList = Object.values(votes);
+        const average =
+          voteList.length > 0
+            ? Math.round((voteList.reduce((acc, v) => acc + v.score, 0) / voteList.length) * 10) /
+              10
+            : null;
+        const latestVoteAt =
+          voteList.length > 0 ? Math.max(...voteList.map((v) => v.votedAt || 0)) : undefined;
+        const nextItem: CraftItem = {
+          ...item,
+          votes,
+          grade: average,
+          ...(latestVoteAt ? { gradedAt: latestVoteAt } : {}),
+        };
+        if (!latestVoteAt) {
+          delete nextItem.gradedAt;
+        }
+        items.push(nextItem);
+        continue;
+      }
+    }
+
+    items.push(item);
+  }
+
+  const nextState: RealmState = {
+    realmCode: state.realmCode,
+    ...(state.realmPassword ? { realmPassword: state.realmPassword } : {}),
+    ...(state.realmCodeHash ? { realmCodeHash: state.realmCodeHash } : {}),
+    players,
+    items,
+    ...(deletedPlayerIds.length > 0 ? { deletedPlayerIds } : {}),
+    ...(deletedItemIds.length > 0 ? { deletedItemIds } : {}),
+  };
+
+  return nextState;
+}
+
 export function loadRealmState(): RealmState {
   try {
     const raw = localStorage.getItem(STORAGE_REALM_KEY);
@@ -604,13 +683,17 @@ export function loadRealmState(): RealmState {
     );
     const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
     const items = normalizeStarterDemoItems(rawItems, realmCode);
-    const nextState: RealmState = {
+    const deletedPlayerIds = normalizeTombstoneIds(parsed.deletedPlayerIds);
+    const deletedItemIds = normalizeTombstoneIds(parsed.deletedItemIds);
+    const nextState = applyRealmTombstones({
       realmCode,
       ...(realmPassword ? { realmPassword } : {}),
       ...(realmCodeHash ? { realmCodeHash } : {}),
       players,
       items,
-    };
+      ...(deletedPlayerIds.length > 0 ? { deletedPlayerIds } : {}),
+      ...(deletedItemIds.length > 0 ? { deletedItemIds } : {}),
+    });
     saveRealmState(nextState);
     return nextState;
   } catch {
@@ -831,14 +914,24 @@ export function mergeRealmStates(local: RealmState, remote: RealmState): RealmSt
   }
 
   const realmCodeHash = local.realmCodeHash || remote.realmCodeHash;
+  const deletedPlayerIds = normalizeTombstoneIds([
+    ...(local.deletedPlayerIds || []),
+    ...(remote.deletedPlayerIds || []),
+  ]);
+  const deletedItemIds = normalizeTombstoneIds([
+    ...(local.deletedItemIds || []),
+    ...(remote.deletedItemIds || []),
+  ]);
 
-  return {
+  return applyRealmTombstones({
     realmCode: local.realmCode,
     ...(local.realmPassword ? { realmPassword: local.realmPassword } : {}),
     ...(realmCodeHash ? { realmCodeHash } : {}),
     players: normalizePlayersMap(mergedPlayers),
     items: mergedItems,
-  };
+    ...(deletedPlayerIds.length > 0 ? { deletedPlayerIds } : {}),
+    ...(deletedItemIds.length > 0 ? { deletedItemIds } : {}),
+  });
 }
 
 function getFirestoreDocUrl(
