@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 export interface InlineColorPickerProps {
   color: string;
   onChange: (hex: string) => void;
+  svHeight?: number;
 }
 
 interface Hsv {
@@ -81,7 +82,11 @@ function hexToHsv(hex: string, fallbackHue = 180): Hsv {
   return { h, s, v };
 }
 
-export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onChange }) => {
+export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
+  color,
+  onChange,
+  svHeight = 112,
+}) => {
   const [hsv, setHsv] = useState<Hsv>(() => hexToHsv(color));
   const hsvRef = useRef<Hsv>(hsv);
   hsvRef.current = hsv;
@@ -99,6 +104,15 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onC
     }
   }, [color]);
 
+  const commitHsv = useCallback(
+    (next: Hsv) => {
+      hsvRef.current = next;
+      setHsv(next);
+      onChange(hsvToHex(next.h, next.s, next.v));
+    },
+    [onChange]
+  );
+
   const updateSvFromPointer = useCallback(
     (clientX: number, clientY: number) => {
       const el = svRef.current;
@@ -107,12 +121,9 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onC
       if (rect.width <= 0 || rect.height <= 0) return;
       const s = clamp((clientX - rect.left) / rect.width, 0, 1);
       const v = clamp(1 - (clientY - rect.top) / rect.height, 0, 1);
-      const next: Hsv = { h: hsvRef.current.h, s, v };
-      hsvRef.current = next;
-      setHsv(next);
-      onChange(hsvToHex(next.h, next.s, next.v));
+      commitHsv({ h: hsvRef.current.h, s, v });
     },
-    [onChange]
+    [commitHsv]
   );
 
   const updateHueFromPointer = useCallback(
@@ -123,12 +134,9 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onC
       if (rect.width <= 0) return;
       const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
       const h = ratio * 360;
-      const next: Hsv = { h, s: hsvRef.current.s, v: hsvRef.current.v };
-      hsvRef.current = next;
-      setHsv(next);
-      onChange(hsvToHex(next.h, next.s, next.v));
+      commitHsv({ h, s: hsvRef.current.s, v: hsvRef.current.v });
     },
-    [onChange]
+    [commitHsv]
   );
 
   const handleSvPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -151,6 +159,46 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onC
     draggingSvRef.current = false;
   };
 
+  const handleSvKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 0.01 : 0.05;
+    let { s, v } = hsvRef.current;
+    let handled = true;
+
+    switch (e.key) {
+      case 'ArrowLeft':
+        s = clamp(s - step, 0, 1);
+        break;
+      case 'ArrowRight':
+        s = clamp(s + step, 0, 1);
+        break;
+      case 'ArrowUp':
+        v = clamp(v + step, 0, 1);
+        break;
+      case 'ArrowDown':
+        v = clamp(v - step, 0, 1);
+        break;
+      case 'PageUp':
+        v = clamp(v + 0.15, 0, 1);
+        break;
+      case 'PageDown':
+        v = clamp(v - 0.15, 0, 1);
+        break;
+      case 'Home':
+        s = 0;
+        break;
+      case 'End':
+        s = 1;
+        break;
+      default:
+        handled = false;
+    }
+
+    if (handled) {
+      e.preventDefault();
+      commitHsv({ h: hsvRef.current.h, s, v });
+    }
+  };
+
   const handleHuePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     try {
@@ -171,6 +219,42 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onC
     draggingHueRef.current = false;
   };
 
+  const handleHueKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 2 : 10;
+    let h = hsvRef.current.h;
+    let handled = true;
+
+    switch (e.key) {
+      case 'ArrowLeft':
+      case 'ArrowDown':
+        h = (h - step + 360) % 360;
+        break;
+      case 'ArrowRight':
+      case 'ArrowUp':
+        h = (h + step) % 360;
+        break;
+      case 'PageDown':
+        h = (h - 30 + 360) % 360;
+        break;
+      case 'PageUp':
+        h = (h + 30) % 360;
+        break;
+      case 'Home':
+        h = 0;
+        break;
+      case 'End':
+        h = 359;
+        break;
+      default:
+        handled = false;
+    }
+
+    if (handled) {
+      e.preventDefault();
+      commitHsv({ h, s: hsvRef.current.s, v: hsvRef.current.v });
+    }
+  };
+
   const pureHueColor = `hsl(${Math.round(hsv.h)}, 100%, 50%)`;
 
   return (
@@ -179,16 +263,23 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onC
       <div
         ref={svRef}
         role="slider"
+        tabIndex={0}
         aria-label="Pick shade and brightness"
-        aria-valuetext={color}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(hsv.s * 100)}
+        aria-valuetext={`${color.toUpperCase()} (saturation ${Math.round(
+          hsv.s * 100
+        )}%, brightness ${Math.round(hsv.v * 100)}%)`}
         onPointerDown={handleSvPointerDown}
         onPointerMove={handleSvPointerMove}
         onPointerUp={handleSvPointerUp}
         onPointerCancel={handleSvPointerUp}
+        onKeyDown={handleSvKeyDown}
         style={{
           position: 'relative',
           width: '100%',
-          height: '112px',
+          height: `${svHeight}px`,
           backgroundColor: pureHueColor,
           backgroundImage:
             'linear-gradient(to top, #000000, rgba(0,0,0,0)), linear-gradient(to right, #ffffff, rgba(255,255,255,0))',
@@ -223,18 +314,21 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({ color, onC
       <div
         ref={hueRef}
         role="slider"
+        tabIndex={0}
         aria-label="Pick hue"
         aria-valuemin={0}
         aria-valuemax={360}
         aria-valuenow={Math.round(hsv.h)}
+        aria-valuetext={`Hue ${Math.round(hsv.h)} degrees (${color.toUpperCase()})`}
         onPointerDown={handleHuePointerDown}
         onPointerMove={handleHuePointerMove}
         onPointerUp={handleHuePointerUp}
         onPointerCancel={handleHuePointerUp}
+        onKeyDown={handleHueKeyDown}
         style={{
           position: 'relative',
           width: '100%',
-          height: '22px',
+          height: '20px',
           background:
             'linear-gradient(to right, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)',
           border: '2px solid #141414',

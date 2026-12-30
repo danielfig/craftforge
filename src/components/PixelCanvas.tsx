@@ -3,7 +3,7 @@ import { BLANK_TEMPLATE, COLOR_PALETTES, ItemTemplate } from '../assets/template
 import { DrawTool, PixelCanvasEditorState } from '../types';
 import { playSound } from '../utils/sounds';
 import { InlineColorPicker } from './InlineColorPicker';
-import { TemplatePicker } from './TemplatePicker';
+import { TemplateApplyOptions, TemplatePicker } from './TemplatePicker';
 
 export type { DrawTool, PixelCanvasEditorState } from '../types';
 
@@ -152,6 +152,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
   const onEditorStateChangeRef = useRef(onEditorStateChange);
   onEditorStateChangeRef.current = onEditorStateChange;
   const prevResetTokenRef = useRef<number | undefined>(historyResetToken);
+  const lastChangeWasTemplateRef = useRef<boolean>(false);
 
   // Keep workingPixelsRef in sync when parent updates pixels (e.g. reset after sending)
   useEffect(() => {
@@ -181,6 +182,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       strokeChangedRef.current = false;
       preStrokeSnapshotRef.current = null;
       lastCellRef.current = null;
+      lastChangeWasTemplateRef.current = false;
     }
   }, [historyResetToken]);
 
@@ -285,6 +287,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
         }
         const didChange = filled.some((v, i) => v !== before[i]);
         if (didChange) {
+          lastChangeWasTemplateRef.current = false;
           pushUndo(before);
           workingPixelsRef.current = filled;
           onChange(filled);
@@ -330,6 +333,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     isDrawingRef.current = false;
     lastCellRef.current = null;
     if (strokeChangedRef.current && preStrokeSnapshotRef.current) {
+      lastChangeWasTemplateRef.current = false;
       pushUndo(preStrokeSnapshotRef.current);
     }
     preStrokeSnapshotRef.current = null;
@@ -338,6 +342,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
+    lastChangeWasTemplateRef.current = false;
     const previous = undoStack[undoStack.length - 1];
     const current = workingPixelsRef.current.slice();
     setUndoStack((prev) => prev.slice(0, -1));
@@ -352,6 +357,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
+    lastChangeWasTemplateRef.current = false;
     const nextState = redoStack[redoStack.length - 1];
     const current = workingPixelsRef.current.slice();
     setRedoStack((prev) => prev.slice(0, -1));
@@ -368,6 +374,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     const current = workingPixelsRef.current;
     const hasAnyPixel = current.some((p) => p !== '');
     if (!hasAnyPixel) return;
+    lastChangeWasTemplateRef.current = false;
     pushUndo(current.slice());
     const blank = createBlankPixels();
     workingPixelsRef.current = blank;
@@ -376,11 +383,12 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
   }, [onChange, pushUndo]);
 
   const handleLoadTemplate = useCallback(
-    (template: ItemTemplate) => {
+    (template: ItemTemplate, options?: TemplateApplyOptions) => {
       const current = workingPixelsRef.current;
       const isBlank = template.id === 'blank' || template.pixels.every((p) => !p);
 
       if (isBlank) {
+        lastChangeWasTemplateRef.current = false;
         const hasAnyPixel = current.some((p) => p !== '');
         if (hasAnyPixel) {
           pushUndo(current.slice());
@@ -396,11 +404,22 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       const next = normalizePixels(template.pixels);
       const changed = next.some((v, i) => v !== current[i]);
       if (changed) {
-        pushUndo(current.slice());
+        const shouldCoalesce = Boolean(options?.coalesceUndo && lastChangeWasTemplateRef.current);
+        if (!shouldCoalesce) {
+          pushUndo(current.slice());
+        }
+        lastChangeWasTemplateRef.current = true;
         workingPixelsRef.current = next;
         onChange(next);
       }
-      playSound('click');
+
+      if (options?.tintHex) {
+        setActiveColor(options.tintHex);
+      }
+
+      if (!options?.silent) {
+        playSound('click');
+      }
       onTemplateSelect?.(template);
     },
     [onChange, onTemplateSelect, pushUndo]
@@ -452,21 +471,33 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
         }
         @media (min-width: 900px) {
           .cf-canvas-main {
-            grid-template-columns: minmax(0, 1fr) 232px;
-            gap: 10px;
+            grid-template-columns: minmax(0, 1fr) 224px;
+            gap: 8px;
             align-items: stretch;
           }
           .cf-tool-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 4px;
           }
           .cf-action-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 4px;
+          }
+          .cf-tool-grid .mc-btn,
+          .cf-action-grid .mc-btn {
+            min-height: 34px !important;
+            padding: 3px 5px !important;
           }
           .cf-swatch-grid {
             grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 4px;
+          }
+          .cf-swatch-grid button {
+            height: 28px !important;
+            min-height: 28px !important;
           }
           .cf-canvas-frame {
-            max-width: 432px;
+            max-width: 368px;
           }
         }
       `}</style>
@@ -792,6 +823,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
             {/* Embedded Direct-Click Color Picker (No Pop-up) */}
             <InlineColorPicker
               color={activeColor}
+              svHeight={82}
               onChange={(hex) => {
                 setActiveColor(hex);
                 if (tool === 'eraser' || tool === 'eyedropper') {
