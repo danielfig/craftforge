@@ -90,12 +90,20 @@ const HEX3_RE = /^#?[0-9a-fA-F]{3}$/;
 const LEADING_MATERIAL_RE =
   /^(Diamond|Iron|Golden|Gold|Stone|Wooden|Wood|Netherite|Emerald|Copper|Leather)\s+(.+)$/i;
 
-// Vanilla Minecraft oak stick/handle palette shared across sword, pickaxe, axe, shovel, hoe, arrow.
+// Vanilla Minecraft oak stick/handle palette shared across sword, pickaxe, axe, shovel, hoe, arrow, spear.
 const OAK_HANDLE_HEXES = new Set<string>([
   '#281e0b',
   '#493615',
   '#684e1e',
   '#896727',
+]);
+
+// Vanilla Minecraft spear lower leather/copper grip wrap palette.
+const SPEAR_GRIP_HEXES = new Set<string>([
+  '#411805',
+  '#67290b',
+  '#a34b22',
+  '#ba5f34',
 ]);
 
 const BOW_STRING_HEXES = new Set<string>([
@@ -718,6 +726,7 @@ function classifySmartRoles(
 
   // Count structural palette signatures so heuristics work both WITH and WITHOUT templateId
   let oakCount = 0;
+  let spearGripCount = 0;
   let warmWoodCount = 0;
   let nonOakChromaticCount = 0;
   let shearsHandleCount = 0;
@@ -740,6 +749,8 @@ function classifySmartRoles(
   for (const rec of records) {
     if (OAK_HANDLE_HEXES.has(rec.hex)) {
       oakCount++;
+    } else if (SPEAR_GRIP_HEXES.has(rec.hex)) {
+      spearGripCount++;
     } else if (rec.lch.C >= 0.04) {
       nonOakChromaticCount++;
     }
@@ -905,6 +916,18 @@ function classifySmartRoles(
     for (const rec of records) {
       if (rec.hex === '#1b2b10') {
         roles.set(rec.index, 'dark-pupil');
+      }
+    }
+    return roles;
+  }
+
+  // 11b. Spear: preserve wooden shaft and lower grip wrap while tinting the spearhead
+  const isSpear =
+    templateId === 'diamond-spear' || (spearGripCount >= 6 && oakCount >= 12 && nonOakChromaticCount >= 16);
+  if (isSpear) {
+    for (const rec of records) {
+      if (OAK_HANDLE_HEXES.has(rec.hex) || SPEAR_GRIP_HEXES.has(rec.hex)) {
+        roles.set(rec.index, 'preserve');
       }
     }
     return roles;
