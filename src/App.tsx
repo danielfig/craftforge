@@ -740,6 +740,12 @@ export default function App() {
     realmRef.current = nextRealm;
     setRealm(nextRealm);
     handleVoteDraftChange(itemId, null);
+    if (!prevVote) {
+      const creatorName = isDemoItem(target)
+        ? 'Neon'
+        : latest.players[target.creatorId]?.name || 'Crafter';
+      showToast(`🎉 Voted ${clampedGrade}/10 on "${target.name}" — Crafted by ${creatorName}!`);
+    }
     if (cloudConfig.enabled && cloudConfig.projectId) {
       void pushRealmToCloud(cloudConfig, nextRealm).catch(() => {
         // next poll will reconcile

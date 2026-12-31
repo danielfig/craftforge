@@ -284,6 +284,15 @@ export function canVoteOnItem(
   return isItemPublished(item) && !item.hidden && Boolean(playerId && item.creatorId !== playerId);
 }
 
+export function canSeeItemCreator(
+  item: CraftItem,
+  playerId: PlayerId | null
+): boolean {
+  if (!playerId) return false;
+  if (item.creatorId === playerId) return true;
+  return Boolean(getItemVotes(item)[playerId]);
+}
+
 export function createStarterDemoItems(realmCode = 'FAMILY-CRAFT'): CraftItem[] {
   // Fixed older timestamps so player-crafted items always sort above starter demos
   const baseTime = Date.UTC(2026, 0, 1, 12, 0, 0);

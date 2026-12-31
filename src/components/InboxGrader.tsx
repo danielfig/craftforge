@@ -14,6 +14,7 @@ import {
   canEditItem,
   canPlayerChangeVote,
   canPublishItem,
+  canSeeItemCreator,
   canVoteOnItem,
   formatAverageScore,
   getItemAverageGrade,
@@ -161,9 +162,22 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   const [selectedGrade, setSelectedGrade] = useState<number | null>(null);
   const [comment, setComment] = useState<string>('');
   const [confirmPublishItemId, setConfirmPublishItemId] = useState<string | null>(null);
+  const [justVotedItemId, setJustVotedItemId] = useState<string | null>(null);
   const benchRef = useRef<HTMLDivElement | null>(null);
   const voteDraftsRef = useRef(voteDrafts);
   voteDraftsRef.current = voteDrafts;
+
+  // Reset reveal state when switching players
+  useEffect(() => {
+    setJustVotedItemId(null);
+  }, [currentPlayerId]);
+
+  // Clear reveal state if the just-voted item is no longer visible
+  useEffect(() => {
+    if (justVotedItemId && !visibleQueueItems.some((item) => item.id === justVotedItemId)) {
+      setJustVotedItemId(null);
+    }
+  }, [justVotedItemId, visibleQueueItems]);
 
   // If user is on 'unvoted' and finishes voting on all items, switch smoothly to 'all'
   useEffect(() => {
@@ -180,8 +194,14 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     return visibleQueueItems;
   }, [queueFilter, unvotedItems, votedItems, myCreatedItems, visibleQueueItems]);
 
-  // Auto-select first item in current filtered list
+  // Auto-select first item in current filtered list (unless holding a just-voted item open to show the crafter reveal)
   useEffect(() => {
+    if (
+      justVotedItemId &&
+      visibleQueueItems.some((item) => item.id === justVotedItemId)
+    ) {
+      return;
+    }
     if (filteredItems.length === 0) {
       if (selectedItemId !== null) {
         setSelectedItemId(null);
@@ -195,12 +215,15 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
       setSelectedItemId(nextId);
       onSelectedItemChange?.(nextId);
     }
-  }, [filteredItems, selectedItemId, onSelectedItemChange]);
+  }, [filteredItems, selectedItemId, onSelectedItemChange, justVotedItemId, visibleQueueItems]);
 
-  const selectedItem = useMemo(
-    () => filteredItems.find((item) => item.id === selectedItemId) || filteredItems[0] || null,
-    [filteredItems, selectedItemId]
-  );
+  const selectedItem = useMemo(() => {
+    if (justVotedItemId) {
+      const revealed = visibleQueueItems.find((item) => item.id === justVotedItemId);
+      if (revealed) return revealed;
+    }
+    return filteredItems.find((item) => item.id === selectedItemId) || filteredItems[0] || null;
+  }, [filteredItems, selectedItemId, justVotedItemId, visibleQueueItems]);
 
   // Reset publish confirmation whenever selected item or active player changes
   useEffect(() => {
@@ -213,6 +236,9 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     [selectedItem, isSelectedPublished]
   );
   const isSelectedCreator = Boolean(selectedItem && selectedItem.creatorId === currentPlayerId);
+  const isSelectedCreatorVisible = Boolean(
+    selectedItem && canSeeItemCreator(selectedItem, currentPlayerId)
+  );
   const canVoteSelected = Boolean(selectedItem && canVoteOnItem(selectedItem, currentPlayerId));
   const canEditSelected = Boolean(selectedItem && canEditItem(selectedItem, currentPlayerId));
   const canPublishSelected = Boolean(
@@ -287,6 +313,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   const handleSelectItem = (itemId: string) => {
     playSound('chest');
     setConfirmPublishItemId(null);
+    setJustVotedItemId(null);
     setSelectedItemId(itemId);
     onSelectedItemChange?.(itemId);
     if (window.innerWidth < 900 && benchRef.current) {
@@ -327,6 +354,9 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
       return;
     }
     playSound('xp');
+    if (!myExistingVote) {
+      setJustVotedItemId(selectedItem.id);
+    }
     onVoteDraftChange?.(selectedItem.id, null);
     onGradeItem(selectedItem.id, selectedGrade, comment.trim());
   };
@@ -467,8 +497,8 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
               color: '#d8d8d8',
             }}
           >
-            Vote 0–10 on other players&apos; items (1 vote change allowed), or view live stats on
-            your own creations!
+            Vote 0–10 on other players&apos; items to reveal who crafted them (1 vote change
+            allowed), or view live stats on your own creations!
           </p>
         </div>
 
@@ -558,6 +588,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   onClick={() => {
                     playSound('click');
                     setConfirmPublishItemId(null);
+                    setJustVotedItemId(null);
                     setQueueFilter(tab.id);
                     onFilterChange?.(tab.id);
                   }}
@@ -592,7 +623,8 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
               <div className="cf-inbox-list">
                 {filteredItems.map((item) => {
                   const published = isItemPublished(item);
-                  const creator = getPlayerProfile(players, item.creatorId);
+                  const creatorVisible = canSeeItemCreator(item, currentPlayerId);
+                  const creator = creatorVisible ? getPlayerProfile(players, item.creatorId) : undefined;
                   const creatorAvatar = creator ? getAvatarUrl(creator.avatarId) : '';
                   const rarityColor = RARITY_COLORS[item.rarity] || '#ffffff';
                   const isActive = selectedItem?.id === item.id;
@@ -645,7 +677,38 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          {isDemoItem(item) ? (
+                          {!creatorVisible ? (
+                            <>
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  width: '24px',
+                                  height: '24px',
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  backgroundColor: '#2a223a',
+                                  border: '2px solid #8a6bbf',
+                                  color: '#ffdd55',
+                                  fontFamily: "'Press Start 2P', monospace",
+                                  fontSize: '0.68rem',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                ?
+                              </span>
+                              <span
+                                style={{
+                                  fontFamily: "'Silkscreen', monospace",
+                                  fontSize: '0.72rem',
+                                  color: '#ffdd55',
+                                }}
+                                title="Vote on this item to reveal who crafted it"
+                              >
+                                Mystery Crafter
+                              </span>
+                            </>
+                          ) : isDemoItem(item) ? (
                             <>
                               <span style={{ color: '#4aedf9', fontSize: '1rem', lineHeight: 1 }}>
                                 ✦
@@ -910,6 +973,100 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                 </span>
               </div>
 
+              {/* Crafter Revealed Banner right after submitting initial vote */}
+              {justVotedItemId === selectedItem.id &&
+                isSelectedCreatorVisible &&
+                !isSelectedCreator &&
+                (() => {
+                  const revealedCreator = isDemoItem(selectedItem)
+                    ? undefined
+                    : getPlayerProfile(players, selectedItem.creatorId);
+                  const revealedName = isDemoItem(selectedItem)
+                    ? 'Neon'
+                    : revealedCreator?.name || 'Crafter';
+                  return (
+                    <div
+                      className="mc-panel-dark"
+                      role="status"
+                      aria-live="polite"
+                      style={{
+                        padding: '12px 14px',
+                        border: '3px solid #ffd700',
+                        backgroundColor: '#242014',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: '10px',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                        {isDemoItem(selectedItem) ? (
+                          <span style={{ color: '#4aedf9', fontSize: '1.3rem', lineHeight: 1 }}>
+                            ✦
+                          </span>
+                        ) : (
+                          revealedCreator && (
+                            <img
+                              src={getAvatarUrl(revealedCreator.avatarId)}
+                              alt={revealedCreator.name}
+                              className="mc-pixelated"
+                              style={{
+                                width: '32px',
+                                height: '32px',
+                                imageRendering: 'pixelated',
+                                border: '2px solid #ffd700',
+                              }}
+                            />
+                          )
+                        )}
+                        <div>
+                          <div
+                            style={{
+                              fontFamily: "'Silkscreen', monospace",
+                              fontSize: '0.72rem',
+                              color: '#ffdd55',
+                            }}
+                          >
+                            🎉 CRAFTER REVEALED!
+                          </div>
+                          <div
+                            style={{
+                              fontFamily: "'VT323', monospace",
+                              fontSize: '1.35rem',
+                              color: isDemoItem(selectedItem) ? '#4aedf9' : '#80ff80',
+                              lineHeight: 1.1,
+                            }}
+                          >
+                            Crafted by <strong>{revealedName}</strong>
+                          </div>
+                        </div>
+                      </div>
+
+                      {unvotedItems.length > 0 && (
+                        <button
+                          type="button"
+                          className="mc-btn mc-btn-gold"
+                          onClick={() => {
+                            playSound('click');
+                            const nextId = unvotedItems[0].id;
+                            setJustVotedItemId(null);
+                            setSelectedItemId(nextId);
+                            onSelectedItemChange?.(nextId);
+                          }}
+                          style={{
+                            minHeight: '42px',
+                            padding: '8px 14px',
+                            fontSize: '0.74rem',
+                          }}
+                        >
+                          NEXT TO VOTE ({unvotedItems.length} LEFT) ▶
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
               {/* Large Crisp Preview + Authentic Minecraft Tooltip */}
               <div
                 style={{
@@ -1011,6 +1168,33 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                     }}
                   >
                     {(() => {
+                      if (!isSelectedCreatorVisible) {
+                        return (
+                          <>
+                            <span
+                              aria-hidden="true"
+                              style={{
+                                width: '24px',
+                                height: '24px',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                backgroundColor: '#2a223a',
+                                border: '2px solid #8a6bbf',
+                                color: '#ffdd55',
+                                fontFamily: "'Press Start 2P', monospace",
+                                fontSize: '0.68rem',
+                                flexShrink: 0,
+                              }}
+                            >
+                              ?
+                            </span>
+                            <span style={{ color: '#ffdd55' }}>
+                              Crafted by ??? — Vote to reveal who crafted this!
+                            </span>
+                          </>
+                        );
+                      }
                       if (isDemoItem(selectedItem)) {
                         return (
                           <>
@@ -1033,8 +1217,8 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                             />
                           )}
                           <span>
-                            Crafted by {selectedCreator?.name || 'Crafter'}
-                            {selectedItem.creatorId === currentPlayerId ? ' (You)' : ''}
+                            Crafted by {selectedCreator?.name || (isSelectedCreator ? 'You' : 'Crafter')}
+                            {isSelectedCreator ? ' (You)' : ''}
                           </span>
                         </>
                       );
@@ -1708,9 +1892,11 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   {(() => {
-                    const eligiblePlayers = allPlayerList.filter(
-                      (p) => p.id !== selectedItem.creatorId || Boolean(selectedVotes[p.id])
-                    );
+                    const eligiblePlayers = isSelectedCreatorVisible
+                      ? allPlayerList.filter(
+                          (p) => p.id !== selectedItem.creatorId || Boolean(selectedVotes[p.id])
+                        )
+                      : allPlayerList.filter((p) => Boolean(selectedVotes[p.id]));
                     const knownIds = new Set(eligiblePlayers.map((p) => p.id));
                     const extraVoterIds = Object.keys(selectedVotes).filter(
                       (id) => !knownIds.has(id)
@@ -1741,8 +1927,9 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                             color: '#bbbbbb',
                           }}
                         >
-                          No other players in this Realm yet — share your Realm invite so friends
-                          can vote and leave comments!
+                          {!isSelectedCreatorVisible
+                            ? 'No votes yet — cast your vote above to reveal who crafted this item!'
+                            : 'No other players in this Realm yet — share your Realm invite so friends can vote and leave comments!'}
                         </div>
                       );
                     }
@@ -1914,6 +2101,20 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                       );
                     });
                   })()}
+                  {!isSelectedCreatorVisible && Object.keys(selectedVotes).length > 0 && (
+                    <div
+                      style={{
+                        padding: '6px 8px',
+                        textAlign: 'center',
+                        fontFamily: "'VT323', monospace",
+                        fontSize: '1.12rem',
+                        color: '#ffdd55',
+                      }}
+                    >
+                      🔒 Cast your vote above to reveal who crafted this item &amp; see remaining
+                      voters.
+                    </div>
+                  )}
                 </div>
               </div>
                 </>

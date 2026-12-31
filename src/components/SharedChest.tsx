@@ -15,6 +15,7 @@ import {
   canEditItem,
   canPlayerChangeVote,
   canPublishItem,
+  canSeeItemCreator,
   canVoteOnItem,
   formatAverageScore,
   getItemAverageGrade,
@@ -123,6 +124,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   const [showVoteEditor, setShowVoteEditor] = useState<boolean>(false);
   const [confirmCardPublishId, setConfirmCardPublishId] = useState<string | null>(null);
   const [confirmModalPublish, setConfirmModalPublish] = useState<boolean>(false);
+  const [justRevealedItemId, setJustRevealedItemId] = useState<string | null>(null);
 
   const playerList = useMemo(() => Object.values(players), [players]);
 
@@ -152,10 +154,11 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     [playerVisibleItems, currentPlayerId]
   );
 
-  // Clear pending publish confirmations if player switches
+  // Clear pending publish confirmations and reveal state if player switches
   useEffect(() => {
     setConfirmCardPublishId(null);
     setConfirmModalPublish(false);
+    setJustRevealedItemId(null);
   }, [currentPlayerId]);
 
   // Reset filter to 'all' if hidden empties or a filtered player was removed
@@ -236,7 +239,9 @@ export const SharedChest: React.FC<SharedChestProps> = ({
       );
     } else if (filter.startsWith('player:')) {
       const targetId = filter.slice('player:'.length);
-      list = nonDemoItems.filter((i) => i.creatorId === targetId);
+      list = nonDemoItems.filter(
+        (i) => i.creatorId === targetId && canSeeItemCreator(i, currentPlayerId)
+      );
     }
 
     return [...list].sort((a, b) => {
@@ -278,6 +283,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
       if (e.key === 'Escape') {
         setInspectItemId(null);
         setConfirmModalPublish(false);
+        setJustRevealedItemId(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -302,6 +308,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     if (!target) return;
     playSound('chest');
     setConfirmModalPublish(false);
+    setJustRevealedItemId(null);
     setInspectItemId(itemId);
     const canVote = canVoteOnItem(target, currentPlayerId);
     const existingVote = canVote ? getItemVotes(target)[currentPlayerId] : undefined;
@@ -707,7 +714,16 @@ export const SharedChest: React.FC<SharedChestProps> = ({
           >
             {filter === 'unpublished'
               ? 'No unpublished items right now. Save a private draft in the Item Studio to edit before publishing!'
-              : 'No items in this chest filter yet. Head to the Item Studio to craft something awesome!'}
+              : filter.startsWith('player:')
+                ? (() => {
+                    const targetId = filter.slice('player:'.length);
+                    if (targetId === currentPlayerId) {
+                      return "You haven't crafted any items yet. Head to the Item Studio to craft something awesome!";
+                    }
+                    const targetName = players[targetId]?.name || 'this player';
+                    return `No revealed items by ${targetName} yet. Vote on items to reveal who crafted them!`;
+                  })()
+                : 'No items in this chest filter yet. Head to the Item Studio to craft something awesome!'}
           </div>
         ) : (
           <div className="cf-chest-grid">
@@ -716,7 +732,10 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               const published = isItemPublished(item);
               const canEdit = canEditItem(item, currentPlayerId);
               const canPublish = canPublishItem(item, currentPlayerId);
-              const creator = demo ? undefined : getPlayerProfile(players, item.creatorId);
+              const creatorVisible = canSeeItemCreator(item, currentPlayerId);
+              const isMyItem = !demo && item.creatorId === currentPlayerId;
+              const creator =
+                !demo && creatorVisible ? getPlayerProfile(players, item.creatorId) : undefined;
               const rarityColor = RARITY_COLORS[item.rarity] || '#ffffff';
               const avgInfo = getItemAverageGrade(item);
               const isGraded = published && avgInfo.average !== null;
@@ -949,7 +968,41 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       borderTop: '2px solid rgba(255,255,255,0.1)',
                     }}
                   >
-                    {demo ? (
+                    {!creatorVisible ? (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            width: '20px',
+                            height: '20px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            backgroundColor: '#2a223a',
+                            border: '2px solid #8a6bbf',
+                            color: '#ffdd55',
+                            fontFamily: "'Press Start 2P', monospace",
+                            fontSize: '0.58rem',
+                            flexShrink: 0,
+                          }}
+                        >
+                          ?
+                        </span>
+                        <span
+                          style={{
+                            fontFamily: "'VT323', monospace",
+                            fontSize: '1.1rem',
+                            color: '#ffdd55',
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                          title="Vote on this item to reveal who crafted it"
+                        >
+                          Vote to reveal
+                        </span>
+                      </>
+                    ) : demo ? (
                       <>
                         <span style={{ color: '#4aedf9', fontSize: '0.95rem', lineHeight: 1 }}>
                           ✦
@@ -993,13 +1046,14 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                           style={{
                             fontFamily: "'VT323', monospace",
                             fontSize: '1.1rem',
-                            color: '#cccccc',
+                            color: isMyItem ? '#80ff80' : '#cccccc',
                             whiteSpace: 'nowrap',
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
                           }}
                         >
-                          {creator?.name || 'Crafter'}
+                          {creator?.name || (isMyItem ? 'You' : 'Crafter')}
+                          {isMyItem ? ' (You)' : ''}
                         </span>
                         {!published ? (
                           <span
@@ -1046,6 +1100,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
             playSound('click');
             setInspectItemId(null);
             setConfirmModalPublish(false);
+            setJustRevealedItemId(null);
           }}
           style={{
             position: 'fixed',
@@ -1129,6 +1184,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                   playSound('click');
                   setInspectItemId(null);
                   setConfirmModalPublish(false);
+                  setJustRevealedItemId(null);
                 }}
                 style={{
                   minWidth: '44px',
@@ -1191,9 +1247,11 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               const inspectCanEdit = canEditItem(inspectItem, currentPlayerId);
               const inspectCanPublish = canPublishItem(inspectItem, currentPlayerId);
               const inspectCanVote = canVoteOnItem(inspectItem, currentPlayerId);
-              const inspectCreator = inspectIsDemo
-                ? undefined
-                : getPlayerProfile(players, inspectItem.creatorId);
+              const inspectCreatorVisible = canSeeItemCreator(inspectItem, currentPlayerId);
+              const inspectCreator =
+                !inspectIsDemo && inspectCreatorVisible
+                  ? getPlayerProfile(players, inspectItem.creatorId)
+                  : undefined;
               const inspectVotes = inspectPublished ? getItemVotes(inspectItem) : {};
               const inspectAvg = inspectPublished
                 ? getItemAverageGrade(inspectItem)
@@ -1210,9 +1268,11 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                     modalComment.trim() !== (myVote.comment || '').trim());
 
               const inspectIsCreator = !inspectIsDemo && inspectItem.creatorId === currentPlayerId;
-              const eligibleVoters = playerList.filter(
-                (p) => p.id !== inspectItem.creatorId || Boolean(inspectVotes[p.id])
-              );
+              const eligibleVoters = inspectCreatorVisible
+                ? playerList.filter(
+                    (p) => p.id !== inspectItem.creatorId || Boolean(inspectVotes[p.id])
+                  )
+                : playerList.filter((p) => Boolean(inspectVotes[p.id]));
               const knownIds = new Set(eligibleVoters.map((p) => p.id));
               const extraVoterIds = Object.keys(inspectVotes).filter((id) => !knownIds.has(id));
               const voterRows = [
@@ -1247,7 +1307,33 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      {inspectIsDemo ? (
+                      {!inspectCreatorVisible ? (
+                        <>
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              width: '24px',
+                              height: '24px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              backgroundColor: '#2a223a',
+                              border: '2px solid #8a6bbf',
+                              color: '#ffdd55',
+                              fontFamily: "'Press Start 2P', monospace",
+                              fontSize: '0.68rem',
+                              flexShrink: 0,
+                            }}
+                          >
+                            ?
+                          </span>
+                          <span>
+                            Crafted by{' '}
+                            <strong style={{ color: '#ffdd55' }}>???</strong>{' '}
+                            <span style={{ color: '#d4c2ff' }}>(Vote to reveal)</span>
+                          </span>
+                        </>
+                      ) : inspectIsDemo ? (
                         <>
                           <span style={{ color: '#4aedf9', fontSize: '1.1rem', lineHeight: 1 }}>
                             ✦
@@ -1268,16 +1354,18 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                           <span>
                             Crafted by{' '}
                             <strong style={{ color: '#55ff55' }}>
-                              {inspectCreator?.name || 'Crafter'}
+                              {inspectCreator?.name || (inspectIsCreator ? 'You' : 'Crafter')}
                             </strong>
-                            {inspectItem.creatorId === currentPlayerId ? ' (You)' : ''}
+                            {inspectIsCreator ? ' (You)' : ''}
                           </span>
                         </>
                       )}
                     </div>
                     <span style={{ color: '#999999' }}>
                       {inspectIsDemo
-                        ? 'Starter Demo'
+                        ? inspectCreatorVisible
+                          ? 'Starter Demo'
+                          : ''
                         : !inspectPublished &&
                             inspectItem.updatedAt &&
                             inspectItem.updatedAt !== inspectItem.createdAt
@@ -1285,6 +1373,62 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                           : formatDate(inspectItem.createdAt)}
                     </span>
                   </div>
+
+                  {/* Crafter Revealed Banner right after submitting first vote inside modal */}
+                  {justRevealedItemId === inspectItem.id &&
+                    inspectCreatorVisible &&
+                    !inspectIsCreator && (
+                      <div
+                        role="status"
+                        aria-live="polite"
+                        style={{
+                          padding: '10px 12px',
+                          backgroundColor: '#242014',
+                          border: '2px solid #ffd700',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '10px',
+                        }}
+                      >
+                        {inspectIsDemo ? (
+                          <span style={{ color: '#4aedf9', fontSize: '1.25rem', lineHeight: 1 }}>
+                            ✦
+                          </span>
+                        ) : (
+                          inspectCreator && (
+                            <img
+                              src={getAvatarUrl(inspectCreator.avatarId)}
+                              alt={inspectCreator.name}
+                              className="mc-pixelated"
+                              style={{
+                                width: '28px',
+                                height: '28px',
+                                imageRendering: 'pixelated',
+                                border: '2px solid #ffd700',
+                              }}
+                            />
+                          )
+                        )}
+                        <div style={{ fontFamily: "'VT323', monospace", fontSize: '1.25rem' }}>
+                          <span
+                            style={{
+                              fontFamily: "'Silkscreen', monospace",
+                              fontSize: '0.68rem',
+                              color: '#ffdd55',
+                              marginRight: '8px',
+                            }}
+                          >
+                            🎉 CRAFTER REVEALED!
+                          </span>
+                          <span style={{ color: inspectIsDemo ? '#4aedf9' : '#80ff80' }}>
+                            Crafted by{' '}
+                            <strong>
+                              {inspectIsDemo ? 'Neon' : inspectCreator?.name || 'Crafter'}
+                            </strong>
+                          </span>
+                        </div>
+                      </div>
+                    )}
 
                   {/* Unpublished Private Draft Controls OR Published Votes & Breakdown */}
                   {!inspectPublished ? (
@@ -1563,8 +1707,9 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                 padding: '8px',
                               }}
                             >
-                              No other players in this Realm yet — invite friends so they can vote
-                              and comment!
+                              {!inspectCreatorVisible
+                                ? 'No votes yet — cast your vote below to reveal who crafted this item!'
+                                : 'No other players in this Realm yet — invite friends so they can vote and comment!'}
                             </div>
                           ) : (
                             voterRows.map((p) => {
@@ -1748,6 +1893,20 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                               </div>
                             );
                           })
+                          )}
+                          {!inspectCreatorVisible && Object.keys(inspectVotes).length > 0 && (
+                            <div
+                              style={{
+                                padding: '6px 8px',
+                                textAlign: 'center',
+                                fontFamily: "'VT323', monospace",
+                                fontSize: '1.12rem',
+                                color: '#ffdd55',
+                              }}
+                            >
+                              🔒 Cast your vote below to reveal who crafted this item &amp; see
+                              remaining voters.
+                            </div>
                           )}
                         </div>
 
@@ -1960,6 +2119,9 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                       if (!inspectCanVote || modalScore === null || !hasModalDiff)
                                         return;
                                       playSound('xp');
+                                      if (!myVote) {
+                                        setJustRevealedItemId(inspectItem.id);
+                                      }
                                       onVoteDraftChange?.(inspectItem.id, null);
                                       onVoteItem(inspectItem.id, modalScore, modalComment.trim());
                                       setShowVoteEditor(false);
