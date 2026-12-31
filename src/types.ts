@@ -108,6 +108,7 @@ export interface PixelCanvasEditorState {
   tool: DrawTool;
   selectedPaletteIdx: number;
   activeColor: string;
+  recentColors: string[];
   mirrorMode: boolean;
   showGrid: boolean;
   undoStack: string[][];

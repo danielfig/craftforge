@@ -15,6 +15,7 @@ import {
   hasStudioDraftContent,
   loadStudioDraft,
   normalizeDraftPixels,
+  saveRecentColors,
   saveStudioDraft,
 } from '../store/draftStore';
 import { playSound } from '../utils/sounds';
@@ -142,10 +143,14 @@ function isSameEditorState(a: PixelCanvasEditorState, b: PixelCanvasEditorState)
     return false;
   }
   if (
+    a.recentColors.length !== b.recentColors.length ||
     a.undoStack.length !== b.undoStack.length ||
     a.redoStack.length !== b.redoStack.length
   ) {
     return false;
+  }
+  for (let i = 0; i < a.recentColors.length; i++) {
+    if (a.recentColors[i] !== b.recentColors[i]) return false;
   }
   for (let i = 0; i < a.undoStack.length; i++) {
     if (a.undoStack[i] !== b.undoStack[i]) return false;
@@ -158,7 +163,7 @@ function isSameEditorState(a: PixelCanvasEditorState, b: PixelCanvasEditorState)
 
 type ToolPrefs = Pick<
   PixelCanvasEditorState,
-  'tool' | 'selectedPaletteIdx' | 'activeColor' | 'mirrorMode' | 'showGrid'
+  'tool' | 'selectedPaletteIdx' | 'activeColor' | 'recentColors' | 'mirrorMode' | 'showGrid'
 >;
 
 type StudioToastMode =
@@ -221,6 +226,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
       tool: initialDraft.tool,
       selectedPaletteIdx: initialDraft.selectedPaletteIdx,
       activeColor: initialDraft.activeColor,
+      recentColors: initialDraft.recentColors,
       mirrorMode: initialDraft.mirrorMode,
       showGrid: initialDraft.showGrid,
       undoStack: editingItem ? [] : initialDraft.undoStack,
@@ -240,6 +246,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
     tool: initialDraft.tool,
     selectedPaletteIdx: initialDraft.selectedPaletteIdx,
     activeColor: initialDraft.activeColor,
+    recentColors: initialDraft.recentColors,
     mirrorMode: initialDraft.mirrorMode,
     showGrid: initialDraft.showGrid,
   });
@@ -442,13 +449,21 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
 
   const handleEditorStateChange = useCallback(
     (next: PixelCanvasEditorState) => {
+      const prevRecent = toolPrefsRef.current.recentColors;
+      const recentChanged =
+        prevRecent.length !== next.recentColors.length ||
+        prevRecent.some((c, i) => c !== next.recentColors[i]);
       toolPrefsRef.current = {
         tool: next.tool,
         selectedPaletteIdx: next.selectedPaletteIdx,
         activeColor: next.activeColor,
+        recentColors: next.recentColors,
         mirrorMode: next.mirrorMode,
         showGrid: next.showGrid,
       };
+      if (recentChanged) {
+        saveRecentColors(workspaceKeyRef.current, next.recentColors);
+      }
       if (isSameEditorState(editorStateRef.current, next)) return;
       editorStateRef.current = next;
       if (!isEditingRef.current) {

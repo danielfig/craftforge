@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 export interface InlineColorPickerProps {
   color: string;
   onChange: (hex: string) => void;
+  onCommit?: (hex: string) => void;
   svHeight?: number;
 }
 
@@ -85,6 +86,7 @@ function hexToHsv(hex: string, fallbackHue = 180): Hsv {
 export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
   color,
   onChange,
+  onCommit,
   svHeight = 112,
 }) => {
   const [hsv, setHsv] = useState<Hsv>(() => hexToHsv(color));
@@ -95,6 +97,7 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
   const hueRef = useRef<HTMLDivElement | null>(null);
   const draggingSvRef = useRef<boolean>(false);
   const draggingHueRef = useRef<boolean>(false);
+  const keyboardDirtyRef = useRef<boolean>(false);
 
   // Sync internal HSV if parent changes color externally (e.g. swatch click or eyedropper)
   useEffect(() => {
@@ -112,6 +115,10 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
     },
     [onChange]
   );
+
+  const emitCommit = useCallback(() => {
+    onCommit?.(hsvToHex(hsvRef.current.h, hsvRef.current.s, hsvRef.current.v));
+  }, [onCommit]);
 
   const updateSvFromPointer = useCallback(
     (clientX: number, clientY: number) => {
@@ -156,7 +163,9 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
   };
 
   const handleSvPointerUp = () => {
+    if (!draggingSvRef.current) return;
     draggingSvRef.current = false;
+    emitCommit();
   };
 
   const handleSvKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -195,6 +204,7 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
 
     if (handled) {
       e.preventDefault();
+      keyboardDirtyRef.current = true;
       commitHsv({ h: hsvRef.current.h, s, v });
     }
   };
@@ -216,7 +226,9 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
   };
 
   const handleHuePointerUp = () => {
+    if (!draggingHueRef.current) return;
     draggingHueRef.current = false;
+    emitCommit();
   };
 
   const handleHueKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -251,8 +263,15 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
 
     if (handled) {
       e.preventDefault();
+      keyboardDirtyRef.current = true;
       commitHsv({ h, s: hsvRef.current.s, v: hsvRef.current.v });
     }
+  };
+
+  const handleKeyboardCommit = () => {
+    if (!keyboardDirtyRef.current) return;
+    keyboardDirtyRef.current = false;
+    emitCommit();
   };
 
   const pureHueColor = `hsl(${Math.round(hsv.h)}, 100%, 50%)`;
@@ -276,6 +295,8 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
         onPointerUp={handleSvPointerUp}
         onPointerCancel={handleSvPointerUp}
         onKeyDown={handleSvKeyDown}
+        onKeyUp={handleKeyboardCommit}
+        onBlur={handleKeyboardCommit}
         style={{
           position: 'relative',
           width: '100%',
@@ -325,6 +346,8 @@ export const InlineColorPicker: React.FC<InlineColorPickerProps> = ({
         onPointerUp={handleHuePointerUp}
         onPointerCancel={handleHuePointerUp}
         onKeyDown={handleHueKeyDown}
+        onKeyUp={handleKeyboardCommit}
+        onBlur={handleKeyboardCommit}
         style={{
           position: 'relative',
           width: '100%',

@@ -322,4 +322,51 @@ describe('InlineColorPicker', () => {
     expect(hueSlider).toHaveAttribute('aria-valuenow', '180');
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it('calls onCommit once on pointer release after SV or hue drags, ignores stray pointerUp, and commits on keyboard keyUp/blur', () => {
+    const onChange = vi.fn();
+    const onCommit = vi.fn();
+    render(<InlineColorPicker color="#ff0000" onChange={onChange} onCommit={onCommit} />);
+
+    const svSlider = screen.getByRole('slider', { name: 'Pick shade and brightness' });
+    const hueSlider = screen.getByRole('slider', { name: 'Pick hue' });
+    mockRect(svSlider, { left: 0, top: 0, width: 100, height: 100 });
+    mockRect(hueSlider, { left: 0, top: 0, width: 100, height: 20 });
+
+    // Stray pointerUp without pointerDown does not fire onCommit
+    dispatchPointer(svSlider, 'pointerup', { pointerId: 1 });
+    dispatchPointer(hueSlider, 'pointerup', { pointerId: 1 });
+    expect(onCommit).not.toHaveBeenCalled();
+
+    // Drag across SV area -> onChange fires during drag, onCommit fires once on release
+    dispatchPointer(svSlider, 'pointerdown', { clientX: 50, clientY: 0, pointerId: 2 });
+    dispatchPointer(svSlider, 'pointermove', { clientX: 80, clientY: 20, pointerId: 2 });
+    dispatchPointer(svSlider, 'pointermove', { clientX: 100, clientY: 0, pointerId: 2 });
+    expect(onCommit).not.toHaveBeenCalled();
+    dispatchPointer(svSlider, 'pointerup', { clientX: 100, clientY: 0, pointerId: 2 });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenLastCalledWith('#ff0000');
+
+    // Drag across Hue bar -> commits final hue once on release
+    dispatchPointer(hueSlider, 'pointerdown', { clientX: 25, pointerId: 3 });
+    dispatchPointer(hueSlider, 'pointermove', { clientX: 50, pointerId: 3 });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    dispatchPointer(hueSlider, 'pointerup', { clientX: 50, pointerId: 3 });
+    expect(onCommit).toHaveBeenCalledTimes(2);
+    expect(onCommit).toHaveBeenLastCalledWith('#00ffff');
+
+    // Keyboard adjustment commits on keyUp and does not double-commit on subsequent blur
+    fireEvent.keyDown(hueSlider, { key: 'ArrowRight' });
+    expect(onCommit).toHaveBeenCalledTimes(2);
+    fireEvent.keyUp(hueSlider, { key: 'ArrowRight' });
+    expect(onCommit).toHaveBeenCalledTimes(3);
+    fireEvent.blur(hueSlider);
+    expect(onCommit).toHaveBeenCalledTimes(3);
+
+    // Keyboard adjustment followed directly by blur commits on blur
+    fireEvent.keyDown(svSlider, { key: 'Home' });
+    fireEvent.blur(svSlider);
+    expect(onCommit).toHaveBeenCalledTimes(4);
+    expect(onCommit).toHaveBeenLastCalledWith('#ffffff');
+  });
 });

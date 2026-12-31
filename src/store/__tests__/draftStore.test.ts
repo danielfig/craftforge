@@ -1,15 +1,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { COLOR_PALETTES } from '../../assets/templates';
 import type { StudioDraft, VoteDraft, WorkspaceScreenState } from '../../types';
 import {
+  MAX_RECENT_COLORS,
+  RECENT_PALETTE_IDX,
+  addRecentColor,
   clearStudioDraft,
   createBlankPixels,
   createDefaultStudioDraft,
   createDefaultWorkspaceScreenState,
   getWorkspaceDraftKey,
   hasStudioDraftContent,
+  loadRecentColors,
   loadStudioDraft,
   loadWorkspaceScreenState,
   normalizeDraftPixels,
+  normalizeHexColorValue,
+  normalizeRecentColors,
+  saveRecentColors,
   saveStudioDraft,
   saveWorkspaceScreenState,
 } from '../draftStore';
@@ -308,6 +316,126 @@ describe('draftStore', () => {
       expect(() =>
         saveWorkspaceScreenState('REALM::p1', createDefaultWorkspaceScreenState())
       ).not.toThrow();
+    });
+  });
+
+  describe('recent colors helpers & persistence', () => {
+    it('normalizes valid hex colors, deduplicates case-insensitively, and caps at MAX_RECENT_COLORS (8)', () => {
+      expect(MAX_RECENT_COLORS).toBe(8);
+      expect(RECENT_PALETTE_IDX).toBe(0);
+      expect(normalizeHexColorValue('  #AABBCC ')).toBe('#aabbcc');
+      expect(normalizeHexColorValue('#fff')).toBeNull();
+      expect(normalizeHexColorValue(123)).toBeNull();
+
+      expect(normalizeRecentColors('not-an-array')).toEqual([]);
+      expect(
+        normalizeRecentColors([
+          '#FF0000',
+          '#00ff00',
+          '#ff0000',
+          'invalid',
+          '#0000ff',
+          '#111111',
+          '#222222',
+          '#333333',
+          '#444444',
+          '#555555',
+          '#666666',
+        ])
+      ).toEqual([
+        '#ff0000',
+        '#00ff00',
+        '#0000ff',
+        '#111111',
+        '#222222',
+        '#333333',
+        '#444444',
+        '#555555',
+      ]);
+    });
+
+    it('adds recent colors newest-first, promotes duplicates, avoids churn when already first, and evicts oldest past 8', () => {
+      let colors: string[] = [];
+      const palette = [
+        '#111111',
+        '#222222',
+        '#333333',
+        '#444444',
+        '#555555',
+        '#666666',
+        '#777777',
+        '#888888',
+      ];
+      for (const hex of palette) {
+        colors = addRecentColor(colors, hex);
+      }
+      expect(colors).toEqual([
+        '#888888',
+        '#777777',
+        '#666666',
+        '#555555',
+        '#444444',
+        '#333333',
+        '#222222',
+        '#111111',
+      ]);
+
+      // Adding the same first color returns the exact same reference
+      expect(addRecentColor(colors, '#888888')).toBe(colors);
+      // Invalid color returns the exact same reference
+      expect(addRecentColor(colors, 'not-a-color')).toBe(colors);
+
+      // Re-picking an older color promotes it to slot 0 without duplicating
+      const promoted = addRecentColor(colors, '#333333');
+      expect(promoted).toEqual([
+        '#333333',
+        '#888888',
+        '#777777',
+        '#666666',
+        '#555555',
+        '#444444',
+        '#222222',
+        '#111111',
+      ]);
+
+      // Picking a 9th distinct color evicts the oldest (#111111)
+      const evicted = addRecentColor(promoted, '#999999');
+      expect(evicted).toHaveLength(8);
+      expect(evicted[0]).toBe('#999999');
+      expect(evicted).not.toContain('#111111');
+    });
+
+    it('persists recent colors per workspace, survives clearStudioDraft, handles corrupt/quota storage, and clamps palette index to COLOR_PALETTES.length', () => {
+      const keyA = 'REALM::p1';
+      const keyB = 'REALM::p2';
+
+      expect(loadRecentColors(keyA)).toEqual([]);
+      saveRecentColors(keyA, ['#AA0000', '#00bb00']);
+      expect(loadRecentColors(keyA)).toEqual(['#aa0000', '#00bb00']);
+      expect(loadRecentColors(keyB)).toEqual([]);
+
+      // Loaded even when no studio draft exists or after clearStudioDraft
+      expect(loadStudioDraft(keyA).recentColors).toEqual(['#aa0000', '#00bb00']);
+      expect(loadStudioDraft(keyA).selectedPaletteIdx).toBe(RECENT_PALETTE_IDX);
+
+      saveStudioDraft(keyA, {
+        ...createDefaultStudioDraft(),
+        selectedPaletteIdx: COLOR_PALETTES.length + 5,
+        recentColors: ['#123456', '#abcdef'],
+      });
+      expect(loadStudioDraft(keyA).selectedPaletteIdx).toBe(COLOR_PALETTES.length);
+      clearStudioDraft(keyA);
+      expect(loadStudioDraft(keyA).recentColors).toEqual(['#123456', '#abcdef']);
+
+      // Corrupted recent colors JSON falls back cleanly
+      localStorage.setItem(`craftforge_recent_colors_v1:${keyB}`, '{bad');
+      expect(loadRecentColors(keyB)).toEqual([]);
+
+      // Storage write errors are swallowed silently
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new Error('QuotaExceededError');
+      });
+      expect(() => saveRecentColors(keyA, ['#ffffff'])).not.toThrow();
     });
   });
 });

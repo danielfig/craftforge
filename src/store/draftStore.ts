@@ -16,9 +16,12 @@ import { sanitizeRealmCode } from './itemStore';
 
 const STUDIO_DRAFT_PREFIX = 'craftforge_studio_draft_v1:';
 const SCREEN_STATE_PREFIX = 'craftforge_screen_state_v1:';
+const RECENT_COLORS_PREFIX = 'craftforge_recent_colors_v1:';
 const GRID_PIXEL_COUNT = 256;
 const MAX_STORED_HISTORY = 20;
 const MAX_STORED_VOTE_DRAFTS = 50;
+export const RECENT_PALETTE_IDX = 0;
+export const MAX_RECENT_COLORS = 8;
 const DEFAULT_ACTIVE_COLOR = COLOR_PALETTES[0]?.colors[0] || '#4de8e8';
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -92,6 +95,53 @@ function normalizeHistoryStack(raw: unknown): string[][] {
   return frames.slice(-MAX_STORED_HISTORY);
 }
 
+export function normalizeHexColorValue(color: unknown): string | null {
+  if (typeof color !== 'string') return null;
+  const trimmed = color.trim().toLowerCase();
+  return HEX_COLOR_RE.test(trimmed) ? trimmed : null;
+}
+
+export function normalizeRecentColors(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const normalized = normalizeHexColorValue(item);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= MAX_RECENT_COLORS) break;
+  }
+  return out;
+}
+
+export function addRecentColor(prev: string[], color: string): string[] {
+  const normalized = normalizeHexColorValue(color);
+  if (!normalized) return prev;
+  if (prev.length > 0 && prev[0] === normalized) return prev;
+  const next = [normalized, ...prev.filter((c) => c !== normalized)];
+  return next.length > MAX_RECENT_COLORS ? next.slice(0, MAX_RECENT_COLORS) : next;
+}
+
+export function loadRecentColors(workspaceKey: string): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_COLORS_PREFIX + workspaceKey);
+    if (!raw) return [];
+    return normalizeRecentColors(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentColors(workspaceKey: string, colors: string[]): void {
+  try {
+    const normalized = normalizeRecentColors(colors);
+    localStorage.setItem(RECENT_COLORS_PREFIX + workspaceKey, JSON.stringify(normalized));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function createDefaultStudioDraft(): StudioDraft {
   return {
     version: 1,
@@ -102,8 +152,9 @@ export function createDefaultStudioDraft(): StudioDraft {
     rarity: 'rare',
     enchanted: false,
     tool: 'pencil',
-    selectedPaletteIdx: 0,
+    selectedPaletteIdx: RECENT_PALETTE_IDX,
     activeColor: DEFAULT_ACTIVE_COLOR,
+    recentColors: [],
     mirrorMode: false,
     showGrid: true,
     undoStack: [],
@@ -124,18 +175,30 @@ export function hasStudioDraftContent(
 }
 
 export function loadStudioDraft(workspaceKey: string): StudioDraft {
+  const storedRecent = loadRecentColors(workspaceKey);
   try {
     const raw = localStorage.getItem(STUDIO_DRAFT_PREFIX + workspaceKey);
-    if (!raw) return createDefaultStudioDraft();
+    if (!raw) {
+      return {
+        ...createDefaultStudioDraft(),
+        recentColors: storedRecent,
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<Record<keyof StudioDraft, unknown>>;
-    if (!parsed || typeof parsed !== 'object') return createDefaultStudioDraft();
+    if (!parsed || typeof parsed !== 'object') {
+      return {
+        ...createDefaultStudioDraft(),
+        recentColors: storedRecent,
+      };
+    }
 
-    const maxPaletteIdx = Math.max(0, COLOR_PALETTES.length - 1);
+    // Index 0 is "Most Recent"; indices 1..COLOR_PALETTES.length map to COLOR_PALETTES[idx - 1].
+    const maxPaletteIdx = COLOR_PALETTES.length;
     const rawPaletteIdx =
       typeof parsed.selectedPaletteIdx === 'number' && Number.isFinite(parsed.selectedPaletteIdx)
         ? Math.floor(parsed.selectedPaletteIdx)
-        : 0;
-    const selectedPaletteIdx = Math.max(0, Math.min(maxPaletteIdx, rawPaletteIdx));
+        : RECENT_PALETTE_IDX;
+    const selectedPaletteIdx = Math.max(RECENT_PALETTE_IDX, Math.min(maxPaletteIdx, rawPaletteIdx));
 
     const category =
       typeof parsed.category === 'string' && VALID_CATEGORIES.has(parsed.category as ItemCategory)
@@ -157,6 +220,9 @@ export function loadStudioDraft(workspaceKey: string): StudioDraft {
         ? parsed.activeColor
         : DEFAULT_ACTIVE_COLOR;
 
+    const recentColors =
+      storedRecent.length > 0 ? storedRecent : normalizeRecentColors(parsed.recentColors);
+
     return {
       version: 1,
       pixels: normalizeDraftPixels(parsed.pixels),
@@ -168,6 +234,7 @@ export function loadStudioDraft(workspaceKey: string): StudioDraft {
       tool,
       selectedPaletteIdx,
       activeColor,
+      recentColors,
       mirrorMode: Boolean(parsed.mirrorMode),
       showGrid: typeof parsed.showGrid === 'boolean' ? parsed.showGrid : true,
       undoStack: normalizeHistoryStack(parsed.undoStack),
@@ -178,22 +245,29 @@ export function loadStudioDraft(workspaceKey: string): StudioDraft {
           : 0,
     };
   } catch {
-    return createDefaultStudioDraft();
+    return {
+      ...createDefaultStudioDraft(),
+      recentColors: storedRecent,
+    };
   }
 }
 
 export function saveStudioDraft(workspaceKey: string, draft: StudioDraft): boolean {
   const storageKey = STUDIO_DRAFT_PREFIX + workspaceKey;
+  const recentColors = normalizeRecentColors(draft.recentColors);
+
   const payload: StudioDraft = {
     ...draft,
     version: 1,
+    recentColors,
     undoStack: draft.undoStack.slice(-MAX_STORED_HISTORY),
     redoStack: draft.redoStack.slice(-MAX_STORED_HISTORY),
   };
 
+  let saved = false;
   try {
     localStorage.setItem(storageKey, JSON.stringify(payload));
-    return true;
+    saved = true;
   } catch {
     // Fallback on quota errors: preserve the item design without undo/redo history
     try {
@@ -203,11 +277,16 @@ export function saveStudioDraft(workspaceKey: string, draft: StudioDraft): boole
         redoStack: [],
       };
       localStorage.setItem(storageKey, JSON.stringify(compactPayload));
-      return true;
+      saved = true;
     } catch {
       return false;
     }
   }
+
+  if (saved && recentColors.length > 0) {
+    saveRecentColors(workspaceKey, recentColors);
+  }
+  return saved;
 }
 
 export function clearStudioDraft(workspaceKey: string): void {

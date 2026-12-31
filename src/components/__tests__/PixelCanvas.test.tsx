@@ -243,7 +243,9 @@ describe('PixelCanvas', () => {
     dispatchPointer(grid, 'pointerdown', { ...cellCoords(1, 1), pointerId: 2 });
     expect(onChangeSpy).toHaveBeenCalledTimes(1);
 
-    // Pick a new color, enable Mirror mode, and fill (0, 0) -> fills BOTH left (0..3) and mirrored right (12..15)
+    // Pick a new color from Diamond palette (index 1), enable Mirror mode, and fill (0, 0) -> fills BOTH left (0..3) and mirrored right (12..15)
+    const paletteSelect = screen.getByRole('combobox', { name: 'Choose Minecraft color palette' });
+    await user.selectOptions(paletteSelect, '1');
     const newColor = COLOR_PALETTES[0].colors[4];
     await user.click(screen.getByRole('button', { name: `Select color ${newColor}` }));
     await user.click(screen.getByRole('button', { name: /Mirror/i }));
@@ -420,9 +422,9 @@ describe('PixelCanvas', () => {
     await user.click(screen.getByRole('button', { name: /Erase/i }));
     expect(screen.getByRole('button', { name: /Erase/i })).toHaveAttribute('aria-pressed', 'true');
 
-    // Switch palette dropdown to Gold (index 1)
+    // Switch palette dropdown to Gold (index 2, after Most Recent=0 and Diamond=1)
     const paletteSelect = screen.getByRole('combobox', { name: 'Choose Minecraft color palette' });
-    await user.selectOptions(paletteSelect, '1');
+    await user.selectOptions(paletteSelect, '2');
     const goldColor = COLOR_PALETTES[1].colors[3];
 
     // Click a Gold swatch -> updates activeColor and switches back to Draw (pencil)
@@ -482,6 +484,7 @@ describe('PixelCanvas', () => {
           tool: 'fill',
           selectedPaletteIdx: 999,
           activeColor: '#abcdef',
+          recentColors: ['#112233', '#445566'],
           mirrorMode: true,
           showGrid: false,
           undoStack: [BLANK_PIXELS],
@@ -501,8 +504,9 @@ describe('PixelCanvas', () => {
     expect(onEditorStateChange).toHaveBeenCalledWith(
       expect.objectContaining({
         tool: 'fill',
-        selectedPaletteIdx: COLOR_PALETTES.length - 1,
+        selectedPaletteIdx: COLOR_PALETTES.length,
         activeColor: '#abcdef',
+        recentColors: ['#112233', '#445566'],
         mirrorMode: true,
         showGrid: false,
       })
@@ -723,5 +727,117 @@ describe('PixelCanvas', () => {
       pointerType: 'mouse',
     });
     expect(screen.queryByText('Pick (Shift)')).not.toBeInTheDocument();
+  });
+
+  it('defaults palette dropdown to Most Recent with 8 empty slots and saves the 8 most recent picked colors (newest-first, deduplicated, MRU promotion)', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<ControlledCanvas />);
+
+    const paletteSelect = screen.getByRole('combobox', {
+      name: 'Choose Minecraft color palette',
+    }) as HTMLSelectElement;
+    expect(paletteSelect.value).toBe('0');
+    expect(paletteSelect.options[0].textContent).toBe('Most Recent');
+    expect(paletteSelect.options[1].textContent).toBe(COLOR_PALETTES[0].name);
+    expect(container.querySelectorAll('.cf-swatch-empty')).toHaveLength(8);
+    expect(container.querySelectorAll('.cf-swatch-grid button')).toHaveLength(0);
+
+    // Drag InlineColorPicker SV box -> only the final released color is added (not intermediate drag colors)
+    const svSlider = screen.getByRole('slider', { name: 'Pick shade and brightness' });
+    vi.spyOn(svSlider, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 100,
+      height: 100,
+      right: 100,
+      bottom: 100,
+      x: 0,
+      y: 0,
+      toJSON: () => {},
+    });
+    dispatchPointer(svSlider, 'pointerdown', { clientX: 20, clientY: 20, pointerId: 1 });
+    dispatchPointer(svSlider, 'pointermove', { clientX: 50, clientY: 50, pointerId: 1 });
+    dispatchPointer(svSlider, 'pointermove', { clientX: 0, clientY: 0, pointerId: 1 });
+    expect(container.querySelectorAll('.cf-swatch-grid button')).toHaveLength(0);
+    dispatchPointer(svSlider, 'pointerup', { clientX: 0, clientY: 0, pointerId: 1 });
+
+    // Only the final color (#ffffff at x=0, y=0) was added -> 1 swatch + 7 empty slots
+    const afterPicker = Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((el) =>
+      el.getAttribute('aria-label')
+    );
+    expect(afterPicker).toEqual(['Select color #ffffff']);
+    expect(container.querySelectorAll('.cf-swatch-empty')).toHaveLength(7);
+
+    // Switch to Diamond palette (value '1') and pick all 8 colors -> evicts earlier #ffffff since Diamond ends with #ffffff, so use Gold ('2') instead!
+    await user.selectOptions(paletteSelect, '2');
+    const goldColors = COLOR_PALETTES[1].colors;
+    for (const hex of goldColors) {
+      await user.click(screen.getByRole('button', { name: `Select color ${hex}` }));
+    }
+
+    // Switch back to Most Recent ('0') -> displays the 8 Gold colors newest-first (#ffffff evicted), 0 empty slots
+    await user.selectOptions(paletteSelect, '0');
+    expect(container.querySelectorAll('.cf-swatch-empty')).toHaveLength(0);
+    const expectedNewestFirst = goldColors.slice().reverse();
+    const recentLabels = Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((el) =>
+      el.getAttribute('aria-label')
+    );
+    expect(recentLabels).toEqual(expectedNewestFirst.map((hex) => `Select color ${hex}`));
+
+    // Re-pick the 5th swatch inside Most Recent -> promotes it to slot 1 with no duplicates
+    const promotedColor = expectedNewestFirst[4];
+    await user.click(screen.getByRole('button', { name: `Select color ${promotedColor}` }));
+    const afterPromote = Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((el) =>
+      el.getAttribute('aria-label')
+    );
+    expect(afterPromote).toHaveLength(8);
+    expect(afterPromote[0]).toBe(`Select color ${promotedColor}`);
+    expect(new Set(afterPromote).size).toBe(8);
+  });
+
+  it('records colors picked via Eyedropper, Shift-Pick (committing final dragged color), and Pencil drawing in Most Recent', async () => {
+    const user = userEvent.setup();
+    const initial = BLANK_PIXELS.slice();
+    initial[0] = '#11aa22';
+    initial[1] = '#22bb33';
+    initial[2] = '#3344ff';
+
+    const { container } = render(<ControlledCanvas initialPixels={initial} />);
+    const grid = screen.getByRole('application', { name: '16 by 16 pixel art canvas' });
+    mockGridRect(grid);
+
+    // 1. Regular eyedropper click on (0, 0) -> records #11aa22
+    await user.click(screen.getByTitle('Pick color (Hold Shift)'));
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(0, 0), pointerId: 1 });
+    expect(
+      Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((b) =>
+        b.getAttribute('aria-label')
+      )
+    ).toEqual(['Select color #11aa22']);
+
+    // 2. Shift+Pick drag across (1, 0) -> (2, 0) commits only the final color (#3344ff) on pointerup
+    fireEvent.keyDown(window, { key: 'Shift', shiftKey: true });
+    dispatchPointer(grid, 'pointerdown', {
+      ...cellCoords(1, 0),
+      pointerId: 2,
+      shiftKey: true,
+    });
+    dispatchPointer(grid, 'pointermove', {
+      ...cellCoords(2, 0),
+      pointerId: 2,
+      shiftKey: true,
+    });
+    dispatchPointer(grid, 'pointerup', {
+      ...cellCoords(2, 0),
+      pointerId: 2,
+      shiftKey: true,
+    });
+    fireEvent.keyUp(window, { key: 'Shift', shiftKey: false });
+
+    expect(
+      Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((b) =>
+        b.getAttribute('aria-label')
+      )
+    ).toEqual(['Select color #3344ff', 'Select color #11aa22']);
   });
 });

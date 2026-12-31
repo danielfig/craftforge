@@ -620,4 +620,49 @@ describe('ItemStudio', () => {
     });
     expect(screen.queryByText('💾 UNPUBLISHED CHANGES SAVED!')).not.toBeInTheDocument();
   });
+
+  it('defaults to Most Recent palette and persists recent colors across edit mode, reset, and remount', async () => {
+    const user = userEvent.setup();
+    const editingItem = makeEditingItem({ id: 'edit-recent', name: 'Color Staff' });
+
+    const { unmount } = render(
+      <ItemStudio
+        workspaceKey={WORKSPACE_KEY}
+        currentPlayer={CURRENT_PLAYER}
+        otherPlayers={OTHER_PLAYERS}
+        onSendItem={vi.fn()}
+        editingItem={editingItem}
+        onUpdateItem={vi.fn()}
+      />
+    );
+
+    const paletteSelect = screen.getByRole('combobox', {
+      name: 'Choose Minecraft color palette',
+    });
+    expect(paletteSelect).toHaveValue('0');
+
+    // Switch to Gold (value '2') while in edit mode and pick two colors
+    await user.selectOptions(paletteSelect, '2');
+    await user.click(screen.getByRole('button', { name: 'Select color #d99b14' }));
+    await user.click(screen.getByRole('button', { name: 'Select color #f5bd27' }));
+
+    // Unmount and remount in normal draft mode -> recent colors persisted even from edit mode
+    unmount();
+
+    render(
+      <ItemStudio
+        workspaceKey={WORKSPACE_KEY}
+        currentPlayer={CURRENT_PLAYER}
+        otherPlayers={OTHER_PLAYERS}
+        onSendItem={vi.fn()}
+      />
+    );
+
+    const remountedSelect = screen.getByRole('combobox', {
+      name: 'Choose Minecraft color palette',
+    });
+    expect(remountedSelect).toHaveValue('0');
+    expect(screen.getByRole('button', { name: 'Select color #f5bd27' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Select color #d99b14' })).toBeInTheDocument();
+  });
 });
