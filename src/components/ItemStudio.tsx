@@ -26,6 +26,7 @@ import {
 import {
   DEFAULT_ITEM_CATEGORY,
   DEFAULT_ITEM_RARITY,
+  ITEM_DESCRIPTION_MAX,
   getItemDisplayName,
   hasDraftableItemContent,
   validateItemForPublish,
@@ -337,7 +338,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
 
     const snapshot: CraftItemInput = {
       name: latestInputRef.current.name.slice(0, 40),
-      description: latestInputRef.current.description.slice(0, 220),
+      description: latestInputRef.current.description.slice(0, ITEM_DESCRIPTION_MAX),
       category: latestInputRef.current.category,
       rarity: latestInputRef.current.rarity,
       enchanted: Boolean(latestInputRef.current.enchanted),
@@ -1390,14 +1391,14 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                 📜 WHAT DOES IT DO? / HOW DOES IT WORK?
               </label>
               <span style={{ fontSize: '10px', color: '#555' }}>
-                {description.length}/220
+                {description.length}/{ITEM_DESCRIPTION_MAX}
               </span>
             </div>
             <textarea
               id="craft-item-desc"
               className="mc-input"
               rows={2}
-              maxLength={220}
+              maxLength={ITEM_DESCRIPTION_MAX}
               value={description}
               onChange={(e) => {
                 const nextDesc = e.target.value;

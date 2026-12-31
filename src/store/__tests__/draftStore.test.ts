@@ -301,6 +301,45 @@ describe('draftStore', () => {
       expect(consumeLegacyStudioDraft(key)).toBeNull();
       expect(localStorage.getItem(legacyKey)).toBeNull();
     });
+
+    it('preserves legacy draft descriptions up to 440 chars and caps longer ones at 440', () => {
+      const key = 'REALM::p3';
+      const legacyKey = `craftforge_studio_draft_v1:${key}`;
+
+      const longValidDesc = 'L'.repeat(350);
+      localStorage.setItem(
+        legacyKey,
+        JSON.stringify({
+          version: 1,
+          pixels: createBlankPixels(),
+          name: 'Lore Tome',
+          description: longValidDesc,
+          category: 'magic',
+          rarity: 'epic',
+          enchanted: false,
+        })
+      );
+      const migratedValid = consumeLegacyStudioDraft(key);
+      expect(migratedValid).not.toBeNull();
+      expect(migratedValid!.input.description).toBe(longValidDesc);
+      expect(migratedValid!.input.description).toHaveLength(350);
+
+      localStorage.setItem(
+        legacyKey,
+        JSON.stringify({
+          version: 1,
+          pixels: createBlankPixels(),
+          name: 'Overflow Tome',
+          description: 'X'.repeat(500),
+          category: 'magic',
+          rarity: 'epic',
+          enchanted: false,
+        })
+      );
+      const migratedCapped = consumeLegacyStudioDraft(key);
+      expect(migratedCapped).not.toBeNull();
+      expect(migratedCapped!.input.description).toHaveLength(440);
+    });
   });
 
   describe('workspace screen state persistence', () => {

@@ -189,10 +189,16 @@ describe('ItemStudio', () => {
     expect(enchantSwitch).toHaveAttribute('aria-checked', 'false');
     expect(screen.queryByText('✦ Enchanted')).not.toBeInTheDocument();
 
-    // Description and character counter
+    // Description and character counter (max length 440)
     const descInput = screen.getByLabelText(/WHAT DOES IT DO/i);
+    expect(descInput).toHaveAttribute('maxLength', '440');
     await user.type(descInput, 'Mines obsidian instantly!');
-    expect(screen.getByText('25/220')).toBeInTheDocument();
+    expect(screen.getByText('25/440')).toBeInTheDocument();
+
+    const longDesc = 'D'.repeat(350);
+    fireEvent.change(descInput, { target: { value: longDesc } });
+    expect(descInput).toHaveValue(longDesc);
+    expect(screen.getByText('350/440')).toBeInTheDocument();
 
     // Random Idea generator replaces name
     await user.click(screen.getByRole('button', { name: /Idea/i }));
@@ -562,5 +568,37 @@ describe('ItemStudio', () => {
     expect(screen.getByRole('button', { name: 'Select color #f5bd27' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Select color #d99b14' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Select color #4d3108' })).not.toBeInTheDocument();
+  });
+
+  it('auto-saves descriptions up to 440 chars intact and slices overflow at 440', () => {
+    vi.useFakeTimers();
+    try {
+      const onAutoSaveItem = vi.fn().mockReturnValue('item-long-desc');
+      const props = makeStudioProps({ onAutoSaveItem });
+      render(<ItemStudio {...props} />);
+
+      const descInput = screen.getByLabelText(/WHAT DOES IT DO/i);
+      const validLongDesc = 'A'.repeat(350);
+      fireEvent.change(descInput, { target: { value: validLongDesc } });
+
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+
+      expect(onAutoSaveItem).toHaveBeenCalledTimes(1);
+      expect(onAutoSaveItem.mock.calls[0][1].description).toBe(validLongDesc);
+      expect(onAutoSaveItem.mock.calls[0][1].description).toHaveLength(350);
+
+      fireEvent.change(descInput, { target: { value: 'Z'.repeat(500) } });
+
+      act(() => {
+        vi.advanceTimersByTime(600);
+      });
+
+      expect(onAutoSaveItem).toHaveBeenCalledTimes(2);
+      expect(onAutoSaveItem.mock.calls[1][1].description).toHaveLength(440);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

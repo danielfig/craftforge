@@ -1,4 +1,4 @@
-const CACHE_NAME = 'craftforge-v10';
+const CACHE_NAME = 'craftforge-v11';
 const STATIC_ASSETS = [
   './',
   './index.html',

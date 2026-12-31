@@ -17,6 +17,7 @@ import { COLOR_PALETTES } from '../assets/templates';
 import {
   DEFAULT_ITEM_CATEGORY,
   DEFAULT_ITEM_RARITY,
+  ITEM_DESCRIPTION_MAX,
   hasDraftableItemContent,
   sanitizeRealmCode,
 } from './itemStore';
@@ -456,7 +457,9 @@ export function consumeLegacyStudioDraft(workspaceKey: string): LegacyMigratedDr
     const pixels = normalizeDraftPixels(parsed.pixels);
     const name = typeof parsed.name === 'string' ? parsed.name.slice(0, 40) : '';
     const description =
-      typeof parsed.description === 'string' ? parsed.description.slice(0, 220) : '';
+      typeof parsed.description === 'string'
+        ? parsed.description.slice(0, ITEM_DESCRIPTION_MAX)
+        : '';
     const category =
       typeof parsed.category === 'string' && VALID_CATEGORIES.has(parsed.category as ItemCategory)
         ? (parsed.category as ItemCategory)

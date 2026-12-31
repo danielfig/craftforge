@@ -277,7 +277,7 @@ export const DEFAULT_ITEM_CATEGORY: ItemCategory = 'weapon';
 export const DEFAULT_ITEM_RARITY: ItemRarity = 'rare';
 
 const ITEM_NAME_MAX = 40;
-const ITEM_DESCRIPTION_MAX = 220;
+export const ITEM_DESCRIPTION_MAX = 440;
 const ITEM_PIXEL_COUNT = 256;
 const ITEM_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 

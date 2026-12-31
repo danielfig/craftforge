@@ -5,6 +5,7 @@ import {
   DEFAULT_ITEM_CATEGORY,
   DEFAULT_ITEM_RARITY,
   DEFAULT_PLAYERS,
+  ITEM_DESCRIPTION_MAX,
   MAX_VOTE_CHANGES,
   PLAYER_ACCENT_COLORS,
   REALM_NAME_MAX,
@@ -1164,18 +1165,32 @@ describe('itemStore', () => {
         upsertUnpublishedItemInRealm(created!.realm, 'p2', created!.itemId, makeBlankInput({ name: 'Steal' }))
       ).toBeNull();
 
-      const updated = upsertUnpublishedItemInRealm(
+      expect(ITEM_DESCRIPTION_MAX).toBe(440);
+
+      // Preserves descriptions longer than the previous 220 limit up to 440 chars
+      const longValid = upsertUnpublishedItemInRealm(
         created!.realm,
         'p1',
         created!.itemId,
-        makeBlankInput({ name: 'A'.repeat(60), description: 'B'.repeat(260) }),
+        makeBlankInput({ name: 'Long Lore Blade', description: 'L'.repeat(350) }),
+        1500
+      );
+      expect(longValid).not.toBeNull();
+      const longValidItem = longValid!.realm.items.find((i) => i.id === created!.itemId)!;
+      expect(longValidItem.description).toHaveLength(350);
+
+      const updated = upsertUnpublishedItemInRealm(
+        longValid!.realm,
+        'p1',
+        created!.itemId,
+        makeBlankInput({ name: 'A'.repeat(60), description: 'B'.repeat(500) }),
         2000
       );
       expect(updated).not.toBeNull();
       expect(updated!.created).toBe(false);
       const updatedItem = updated!.realm.items.find((i) => i.id === created!.itemId)!;
       expect(updatedItem.name).toHaveLength(40);
-      expect(updatedItem.description).toHaveLength(220);
+      expect(updatedItem.description).toHaveLength(440);
       expect(updatedItem.updatedAt).toBe(2000);
     });
 
@@ -1221,20 +1236,25 @@ describe('itemStore', () => {
           )
         ).toBeNull();
 
-        // Direct publish when itemId === null creates exactly one published item
+        // Direct publish when itemId === null creates exactly one published item and caps description at 440
         const beforeCount = published.realm.items.length;
         const direct = publishItemInRealm(
           published.realm,
           'p1',
           'Alex',
           null,
-          makeBlankInput({ name: 'Instant Bow', pixels: painted }),
+          makeBlankInput({
+            name: 'Instant Bow',
+            description: 'C'.repeat(500),
+            pixels: painted,
+          }),
           4000
         );
         expect(direct.ok).toBe(true);
         if (direct.ok) {
           expect(direct.realm.items).toHaveLength(beforeCount + 1);
           expect(isItemPublished(direct.item)).toBe(true);
+          expect(direct.item.description).toHaveLength(440);
         }
       }
     });
