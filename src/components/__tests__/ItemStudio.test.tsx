@@ -621,7 +621,7 @@ describe('ItemStudio', () => {
     expect(screen.queryByText('💾 UNPUBLISHED CHANGES SAVED!')).not.toBeInTheDocument();
   });
 
-  it('defaults to Most Recent palette and persists recent colors across edit mode, reset, and remount', async () => {
+  it('defaults to Most Recent palette and persists drawn recent colors across edit mode and remount (without saving unselected-only picks)', async () => {
     const user = userEvent.setup();
     const editingItem = makeEditingItem({ id: 'edit-recent', name: 'Color Staff' });
 
@@ -641,12 +641,45 @@ describe('ItemStudio', () => {
     });
     expect(paletteSelect).toHaveValue('0');
 
-    // Switch to Gold (value '2') while in edit mode and pick two colors
-    await user.selectOptions(paletteSelect, '2');
-    await user.click(screen.getByRole('button', { name: 'Select color #d99b14' }));
-    await user.click(screen.getByRole('button', { name: 'Select color #f5bd27' }));
+    const grid = screen.getByRole('application', { name: '16 by 16 pixel art canvas' });
+    vi.spyOn(grid, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 160,
+      height: 160,
+      right: 160,
+      bottom: 160,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
 
-    // Unmount and remount in normal draft mode -> recent colors persisted even from edit mode
+    const drawCell = (cx: number, cy: number, pointerId: number) => {
+      const EventCtor = typeof PointerEvent !== 'undefined' ? PointerEvent : MouseEvent;
+      for (const type of ['pointerdown', 'pointerup'] as const) {
+        const evt = new EventCtor(type, {
+          bubbles: true,
+          cancelable: true,
+          clientX: cx * 10 + 5,
+          clientY: cy * 10 + 5,
+        });
+        if (!('pointerId' in evt)) {
+          Object.defineProperty(evt, 'pointerId', { value: pointerId });
+        }
+        fireEvent(grid, evt);
+      }
+    };
+
+    // Switch to Gold (value '2') while in edit mode:
+    // Select #4d3108 without drawing (should NOT be saved), then select & draw #d99b14 and #f5bd27
+    await user.selectOptions(paletteSelect, '2');
+    await user.click(screen.getByRole('button', { name: 'Select color #4d3108' }));
+    await user.click(screen.getByRole('button', { name: 'Select color #d99b14' }));
+    drawCell(0, 0, 1);
+    await user.click(screen.getByRole('button', { name: 'Select color #f5bd27' }));
+    drawCell(1, 0, 2);
+
+    // Unmount and remount in normal draft mode -> drawn recent colors persisted even from edit mode
     unmount();
 
     render(
@@ -664,5 +697,6 @@ describe('ItemStudio', () => {
     expect(remountedSelect).toHaveValue('0');
     expect(screen.getByRole('button', { name: 'Select color #f5bd27' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Select color #d99b14' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Select color #4d3108' })).not.toBeInTheDocument();
   });
 });

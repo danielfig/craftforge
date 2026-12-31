@@ -729,20 +729,23 @@ describe('PixelCanvas', () => {
     expect(screen.queryByText('Pick (Shift)')).not.toBeInTheDocument();
   });
 
-  it('defaults palette dropdown to Most Recent with 8 empty slots and saves the 8 most recent picked colors (newest-first, deduplicated, MRU promotion)', async () => {
+  it('defaults palette dropdown to Most Recent with 8 empty slots and only saves colors once a square is drawn with them (newest-first, max 8, MRU promotion)', async () => {
     const user = userEvent.setup();
     const { container } = render(<ControlledCanvas />);
 
     const paletteSelect = screen.getByRole('combobox', {
       name: 'Choose Minecraft color palette',
     }) as HTMLSelectElement;
+    const grid = screen.getByRole('application', { name: '16 by 16 pixel art canvas' });
+    mockGridRect(grid);
+
     expect(paletteSelect.value).toBe('0');
     expect(paletteSelect.options[0].textContent).toBe('Most Recent');
     expect(paletteSelect.options[1].textContent).toBe(COLOR_PALETTES[0].name);
     expect(container.querySelectorAll('.cf-swatch-empty')).toHaveLength(8);
     expect(container.querySelectorAll('.cf-swatch-grid button')).toHaveLength(0);
 
-    // Drag InlineColorPicker SV box -> only the final released color is added (not intermediate drag colors)
+    // Selecting a color in InlineColorPicker alone does NOT save it to Most Recent
     const svSlider = screen.getByRole('slider', { name: 'Pick shade and brightness' });
     vi.spyOn(svSlider, 'getBoundingClientRect').mockReturnValue({
       left: 0,
@@ -755,27 +758,43 @@ describe('PixelCanvas', () => {
       y: 0,
       toJSON: () => {},
     });
-    dispatchPointer(svSlider, 'pointerdown', { clientX: 20, clientY: 20, pointerId: 1 });
-    dispatchPointer(svSlider, 'pointermove', { clientX: 50, clientY: 50, pointerId: 1 });
-    dispatchPointer(svSlider, 'pointermove', { clientX: 0, clientY: 0, pointerId: 1 });
-    expect(container.querySelectorAll('.cf-swatch-grid button')).toHaveLength(0);
+    dispatchPointer(svSlider, 'pointerdown', { clientX: 0, clientY: 0, pointerId: 1 });
     dispatchPointer(svSlider, 'pointerup', { clientX: 0, clientY: 0, pointerId: 1 });
+    expect(screen.getByText('#FFFFFF')).toBeInTheDocument();
+    expect(container.querySelectorAll('.cf-swatch-grid button')).toHaveLength(0);
+    expect(container.querySelectorAll('.cf-swatch-empty')).toHaveLength(8);
 
-    // Only the final color (#ffffff at x=0, y=0) was added -> 1 swatch + 7 empty slots
-    const afterPicker = Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((el) =>
-      el.getAttribute('aria-label')
+    // Drawing one square with #ffffff saves it to Most Recent (1 swatch + 7 empty slots)
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(0, 0), pointerId: 2 });
+    dispatchPointer(grid, 'pointerup', { ...cellCoords(0, 0), pointerId: 2 });
+    const afterFirstDraw = Array.from(container.querySelectorAll('.cf-swatch-grid button')).map(
+      (el) => el.getAttribute('aria-label')
     );
-    expect(afterPicker).toEqual(['Select color #ffffff']);
+    expect(afterFirstDraw).toEqual(['Select color #ffffff']);
     expect(container.querySelectorAll('.cf-swatch-empty')).toHaveLength(7);
 
-    // Switch to Diamond palette (value '1') and pick all 8 colors -> evicts earlier #ffffff since Diamond ends with #ffffff, so use Gold ('2') instead!
-    await user.selectOptions(paletteSelect, '2');
+    // Selecting palette swatches WITHOUT drawing does NOT add them to Most Recent
+    await user.selectOptions(paletteSelect, '2'); // Gold
     const goldColors = COLOR_PALETTES[1].colors;
-    for (const hex of goldColors) {
+    await user.click(screen.getByRole('button', { name: `Select color ${goldColors[0]}` }));
+    await user.click(screen.getByRole('button', { name: `Select color ${goldColors[1]}` }));
+    await user.selectOptions(paletteSelect, '0');
+    expect(
+      Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((el) =>
+        el.getAttribute('aria-label')
+      )
+    ).toEqual(['Select color #ffffff']);
+
+    // Now select and draw one square with each of the 8 Gold colors -> evicts earlier #ffffff
+    await user.selectOptions(paletteSelect, '2');
+    for (let i = 0; i < goldColors.length; i++) {
+      const hex = goldColors[i];
       await user.click(screen.getByRole('button', { name: `Select color ${hex}` }));
+      dispatchPointer(grid, 'pointerdown', { ...cellCoords(i + 1, 0), pointerId: 10 + i });
+      dispatchPointer(grid, 'pointerup', { ...cellCoords(i + 1, 0), pointerId: 10 + i });
     }
 
-    // Switch back to Most Recent ('0') -> displays the 8 Gold colors newest-first (#ffffff evicted), 0 empty slots
+    // Switch back to Most Recent ('0') -> displays the 8 Gold colors newest-first (#ffffff evicted)
     await user.selectOptions(paletteSelect, '0');
     expect(container.querySelectorAll('.cf-swatch-empty')).toHaveLength(0);
     const expectedNewestFirst = goldColors.slice().reverse();
@@ -784,9 +803,19 @@ describe('PixelCanvas', () => {
     );
     expect(recentLabels).toEqual(expectedNewestFirst.map((hex) => `Select color ${hex}`));
 
-    // Re-pick the 5th swatch inside Most Recent -> promotes it to slot 1 with no duplicates
+    // Simply clicking the 5th swatch inside Most Recent selects it WITHOUT reordering
     const promotedColor = expectedNewestFirst[4];
     await user.click(screen.getByRole('button', { name: `Select color ${promotedColor}` }));
+    expect(screen.getByText(promotedColor.toUpperCase())).toBeInTheDocument();
+    expect(
+      Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((el) =>
+        el.getAttribute('aria-label')
+      )
+    ).toEqual(expectedNewestFirst.map((hex) => `Select color ${hex}`));
+
+    // Drawing one square with that color promotes it to slot 1 with no duplicates
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(0, 1), pointerId: 30 });
+    dispatchPointer(grid, 'pointerup', { ...cellCoords(0, 1), pointerId: 30 });
     const afterPromote = Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((el) =>
       el.getAttribute('aria-label')
     );
@@ -795,7 +824,7 @@ describe('PixelCanvas', () => {
     expect(new Set(afterPromote).size).toBe(8);
   });
 
-  it('records colors picked via Eyedropper, Shift-Pick (committing final dragged color), and Pencil drawing in Most Recent', async () => {
+  it('does not save colors on Eyedropper, Shift-Pick, Eraser, or no-op draw/fill, and saves when painting or filling a pixel', async () => {
     const user = userEvent.setup();
     const initial = BLANK_PIXELS.slice();
     initial[0] = '#11aa22';
@@ -806,38 +835,52 @@ describe('PixelCanvas', () => {
     const grid = screen.getByRole('application', { name: '16 by 16 pixel art canvas' });
     mockGridRect(grid);
 
-    // 1. Regular eyedropper click on (0, 0) -> records #11aa22
-    await user.click(screen.getByTitle('Pick color (Hold Shift)'));
-    dispatchPointer(grid, 'pointerdown', { ...cellCoords(0, 0), pointerId: 1 });
-    expect(
+    const getRecentLabels = () =>
       Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((b) =>
         b.getAttribute('aria-label')
-      )
-    ).toEqual(['Select color #11aa22']);
+      );
 
-    // 2. Shift+Pick drag across (1, 0) -> (2, 0) commits only the final color (#3344ff) on pointerup
+    // 1. Regular eyedropper click on (0, 0) selects #11aa22 without saving to Most Recent
+    await user.click(screen.getByTitle('Pick color (Hold Shift)'));
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(0, 0), pointerId: 1 });
+    expect(screen.getByText('#11AA22')).toBeInTheDocument();
+    expect(getRecentLabels()).toEqual([]);
+
+    // 2. Clicking the exact same already-#11aa22 cell (0, 0) changes no square -> still not saved
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(0, 0), pointerId: 2 });
+    dispatchPointer(grid, 'pointerup', { ...cellCoords(0, 0), pointerId: 2 });
+    expect(getRecentLabels()).toEqual([]);
+
+    // 3. Drawing a blank square at (0, 1) with #11aa22 saves it
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(0, 1), pointerId: 3 });
+    dispatchPointer(grid, 'pointerup', { ...cellCoords(0, 1), pointerId: 3 });
+    expect(getRecentLabels()).toEqual(['Select color #11aa22']);
+
+    // 4. Shift+Pick on (2, 0) selects #3344ff without saving until drawn/filled
     fireEvent.keyDown(window, { key: 'Shift', shiftKey: true });
     dispatchPointer(grid, 'pointerdown', {
-      ...cellCoords(1, 0),
-      pointerId: 2,
-      shiftKey: true,
-    });
-    dispatchPointer(grid, 'pointermove', {
       ...cellCoords(2, 0),
-      pointerId: 2,
+      pointerId: 4,
       shiftKey: true,
     });
     dispatchPointer(grid, 'pointerup', {
       ...cellCoords(2, 0),
-      pointerId: 2,
+      pointerId: 4,
       shiftKey: true,
     });
     fireEvent.keyUp(window, { key: 'Shift', shiftKey: false });
+    expect(screen.getByText('#3344FF')).toBeInTheDocument();
+    expect(getRecentLabels()).toEqual(['Select color #11aa22']);
 
-    expect(
-      Array.from(container.querySelectorAll('.cf-swatch-grid button')).map((b) =>
-        b.getAttribute('aria-label')
-      )
-    ).toEqual(['Select color #3344ff', 'Select color #11aa22']);
+    // 5. Fill tool on empty region saves #3344ff once pixels are filled
+    await user.click(screen.getByRole('button', { name: /Fill/i }));
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(5, 5), pointerId: 5 });
+    expect(getRecentLabels()).toEqual(['Select color #3344ff', 'Select color #11aa22']);
+
+    // 6. Eraser does not add anything to Most Recent
+    await user.click(screen.getByRole('button', { name: /Erase/i }));
+    dispatchPointer(grid, 'pointerdown', { ...cellCoords(5, 5), pointerId: 6 });
+    dispatchPointer(grid, 'pointerup', { ...cellCoords(5, 5), pointerId: 6 });
+    expect(getRecentLabels()).toEqual(['Select color #3344ff', 'Select color #11aa22']);
   });
 });

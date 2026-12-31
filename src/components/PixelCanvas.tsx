@@ -196,15 +196,10 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     setRecentColors((prev) => addRecentColor(prev, hex));
   }, []);
 
-  const commitShiftPickedColor = useCallback(() => {
-    if (!isShiftPickingRef.current) return;
+  const resetShiftPicking = useCallback(() => {
     isShiftPickingRef.current = false;
-    const picked = lastPickedColorRef.current;
     lastPickedColorRef.current = null;
-    if (picked) {
-      recordRecentColor(picked);
-    }
-  }, [recordRecentColor]);
+  }, []);
 
   const setShiftPick = useCallback((next: boolean) => {
     if (isShiftPickActiveRef.current === next) return;
@@ -320,11 +315,14 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       if (changed) {
         workingPixelsRef.current = next;
         strokeChangedRef.current = true;
+        if (drawTool === 'pencil') {
+          recordRecentColor(color);
+        }
         onChange(next);
         playThrottledPaintSound(drawTool === 'eraser' ? 'erase' : 'paint');
       }
     },
-    [mirrorMode, onChange, playThrottledPaintSound]
+    [mirrorMode, onChange, playThrottledPaintSound, recordRecentColor]
   );
 
   const samplePixelWithShift = useCallback((x: number, y: number, isDrag: boolean) => {
@@ -381,7 +379,6 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
         if (picked) {
           activeColorRef.current = picked;
           setActiveColor(picked);
-          recordRecentColor(picked);
           toolRef.current = 'pencil';
           setTool('pencil');
           playSound('click');
@@ -394,7 +391,6 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       }
 
       if (currentTool === 'fill') {
-        recordRecentColor(activeColorRef.current);
         const before = workingPixelsRef.current.slice();
         let filled = floodFill(before, x, y, activeColorRef.current);
         if (mirrorMode) {
@@ -403,6 +399,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
         }
         const didChange = filled.some((v, i) => v !== before[i]);
         if (didChange) {
+          recordRecentColor(activeColorRef.current);
           lastChangeWasTemplateRef.current = false;
           pushUndo(before);
           workingPixelsRef.current = filled;
@@ -413,9 +410,6 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       }
 
       // Pencil or Eraser stroke
-      if (currentTool === 'pencil') {
-        recordRecentColor(activeColorRef.current);
-      }
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
@@ -447,7 +441,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
       if (isShiftPickingRef.current) {
         if (e.pointerType === 'mouse' && !e.shiftKey) {
-          commitShiftPickedColor();
+          resetShiftPicking();
           setShiftPick(false);
           return;
         }
@@ -467,15 +461,15 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     },
     [
       applyDrawAtCells,
-      commitShiftPickedColor,
       getCellFromPointer,
+      resetShiftPicking,
       samplePixelWithShift,
       setShiftPick,
     ]
   );
 
   const finishStroke = useCallback(() => {
-    commitShiftPickedColor();
+    resetShiftPicking();
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
     lastCellRef.current = null;
@@ -485,7 +479,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     }
     preStrokeSnapshotRef.current = null;
     strokeChangedRef.current = false;
-  }, [commitShiftPickedColor, pushUndo]);
+  }, [pushUndo, resetShiftPicking]);
 
   // Hold Shift on keyboard to temporarily switch to Pick (eyedropper) mode,
   // returning to the previous drawing tool when Shift is released.
@@ -493,7 +487,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) {
         if (isShiftPickActiveRef.current || isShiftPickingRef.current) {
-          commitShiftPickedColor();
+          resetShiftPicking();
           setShiftPick(false);
         }
         return;
@@ -510,14 +504,14 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Shift' && !e.shiftKey) {
-        commitShiftPickedColor();
+        resetShiftPicking();
         setShiftPick(false);
       }
     };
 
     const clearShiftPick = () => {
       if (isShiftPickActiveRef.current || isShiftPickingRef.current) {
-        commitShiftPickedColor();
+        resetShiftPicking();
         setShiftPick(false);
       }
     };
@@ -547,7 +541,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       document.removeEventListener('focusin', handleFocusIn);
     };
-  }, [commitShiftPickedColor, finishStroke, setShiftPick]);
+  }, [finishStroke, resetShiftPicking, setShiftPick]);
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
@@ -624,9 +618,6 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
       if (options?.tintHex) {
         setActiveColor(options.tintHex);
-        if (!options.silent) {
-          recordRecentColor(options.tintHex);
-        }
       }
 
       if (!options?.silent) {
@@ -634,7 +625,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       }
       onTemplateSelect?.(template);
     },
-    [onChange, onTemplateSelect, pushUndo, recordRecentColor]
+    [onChange, onTemplateSelect, pushUndo]
   );
 
   const handleSelectBlank = useCallback(() => {
@@ -1056,9 +1047,6 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
                   setTool('pencil');
                 }
               }}
-              onCommit={(hex) => {
-                recordRecentColor(hex);
-              }}
             />
 
             {/* Palette Switcher Dropdown */}
@@ -1098,7 +1086,6 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
                     type="button"
                     onClick={() => {
                       setActiveColor(hex);
-                      recordRecentColor(hex);
                       if (tool === 'eraser' || tool === 'eyedropper') {
                         setTool('pencil');
                       }
@@ -1127,7 +1114,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
                   key={`empty-recent-${emptyIdx}`}
                   className="cf-swatch-empty"
                   aria-hidden="true"
-                  title="Pick a color to save it here"
+                  title="Draw a square with a color to save it here"
                   style={{
                     height: '38px',
                     minHeight: '38px',
