@@ -102,6 +102,25 @@ function getLinePoints(x0: number, y0: number, x1: number, y1: number): [number,
 
 const VALID_TOOLS: DrawTool[] = ['pencil', 'eraser', 'fill', 'eyedropper'];
 
+function isTextOrSliderTarget(target: EventTarget | null): boolean {
+  const el =
+    target instanceof HTMLElement
+      ? target
+      : document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  if (el.getAttribute('role') === 'slider') return true;
+  return false;
+}
+
+function hasOpenModalDialog(): boolean {
+  return Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+}
+
 export const PixelCanvas: React.FC<PixelCanvasProps> = ({
   pixels,
   onChange,
@@ -115,6 +134,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       ? initialEditorState.tool
       : 'pencil'
   );
+  const [isShiftPickActive, setIsShiftPickActive] = useState<boolean>(false);
   const [selectedPaletteIdx, setSelectedPaletteIdx] = useState<number>(() => {
     const maxIdx = Math.max(0, COLOR_PALETTES.length - 1);
     const raw = initialEditorState?.selectedPaletteIdx;
@@ -144,6 +164,13 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
   const gridRef = useRef<HTMLDivElement | null>(null);
   const isDrawingRef = useRef<boolean>(false);
+  const isShiftPickActiveRef = useRef<boolean>(false);
+  const isShiftPickingRef = useRef<boolean>(false);
+  const lastPickedColorRef = useRef<string | null>(null);
+  const toolRef = useRef<DrawTool>(tool);
+  toolRef.current = tool;
+  const activeColorRef = useRef<string>(activeColor);
+  activeColorRef.current = activeColor;
   const strokeChangedRef = useRef<boolean>(false);
   const preStrokeSnapshotRef = useRef<string[] | null>(null);
   const workingPixelsRef = useRef<string[]>(normalizePixels(pixels));
@@ -153,6 +180,14 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
   onEditorStateChangeRef.current = onEditorStateChange;
   const prevResetTokenRef = useRef<number | undefined>(historyResetToken);
   const lastChangeWasTemplateRef = useRef<boolean>(false);
+
+  const effectiveTool: DrawTool = isShiftPickActive ? 'eyedropper' : tool;
+
+  const setShiftPick = useCallback((next: boolean) => {
+    if (isShiftPickActiveRef.current === next) return;
+    isShiftPickActiveRef.current = next;
+    setIsShiftPickActive(next);
+  }, []);
 
   // Keep workingPixelsRef in sync when parent updates pixels (e.g. reset after sending)
   useEffect(() => {
@@ -179,6 +214,8 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       setUndoStack([]);
       setRedoStack([]);
       isDrawingRef.current = false;
+      isShiftPickingRef.current = false;
+      lastPickedColorRef.current = null;
       strokeChangedRef.current = false;
       preStrokeSnapshotRef.current = null;
       lastCellRef.current = null;
@@ -220,7 +257,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
 
   const applyDrawAtCells = useCallback(
     (cells: [number, number][], drawTool: 'pencil' | 'eraser') => {
-      const color = drawTool === 'eraser' ? '' : activeColor;
+      const color = drawTool === 'eraser' ? '' : activeColorRef.current;
       const current = workingPixelsRef.current;
       let changed = false;
       let next = current;
@@ -254,8 +291,25 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
         playThrottledPaintSound(drawTool === 'eraser' ? 'erase' : 'paint');
       }
     },
-    [activeColor, mirrorMode, onChange, playThrottledPaintSound]
+    [mirrorMode, onChange, playThrottledPaintSound]
   );
+
+  const samplePixelWithShift = useCallback((x: number, y: number, isDrag: boolean) => {
+    const picked = workingPixelsRef.current[y * GRID_SIZE + x] || '';
+    if (picked) {
+      if (isDrag && picked === lastPickedColorRef.current) return;
+      lastPickedColorRef.current = picked;
+      activeColorRef.current = picked;
+      setActiveColor(picked);
+      if (toolRef.current === 'eraser' || toolRef.current === 'eyedropper') {
+        toolRef.current = 'pencil';
+        setTool('pencil');
+      }
+      playSound('click');
+    } else if (!isDrag) {
+      lastPickedColorRef.current = '';
+    }
+  }, []);
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -265,25 +319,52 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       const [x, y] = cell;
       setHoverCell(cell);
 
-      if (tool === 'eyedropper') {
+      // Self-heal if a mouse click arrives without Shift held while Shift-pick was stuck on
+      if (e.pointerType === 'mouse' && !e.shiftKey && isShiftPickActiveRef.current) {
+        setShiftPick(false);
+      }
+
+      const shiftModifierHeld = e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+      const viaShiftPick = isShiftPickActiveRef.current || shiftModifierHeld;
+
+      if (viaShiftPick) {
+        if (shiftModifierHeld && !isShiftPickActiveRef.current) {
+          setShiftPick(true);
+        }
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if pointer capture is unavailable
+        }
+        isShiftPickingRef.current = true;
+        samplePixelWithShift(x, y, false);
+        return;
+      }
+
+      const currentTool = toolRef.current;
+
+      if (currentTool === 'eyedropper') {
         const picked = workingPixelsRef.current[y * GRID_SIZE + x] || '';
         if (picked) {
+          activeColorRef.current = picked;
           setActiveColor(picked);
+          toolRef.current = 'pencil';
           setTool('pencil');
           playSound('click');
         } else {
+          toolRef.current = 'eraser';
           setTool('eraser');
           playSound('click');
         }
         return;
       }
 
-      if (tool === 'fill') {
+      if (currentTool === 'fill') {
         const before = workingPixelsRef.current.slice();
-        let filled = floodFill(before, x, y, activeColor);
+        let filled = floodFill(before, x, y, activeColorRef.current);
         if (mirrorMode) {
           const mx = GRID_SIZE - 1 - x;
-          filled = floodFill(filled, mx, y, activeColor);
+          filled = floodFill(filled, mx, y, activeColorRef.current);
         }
         const didChange = filled.some((v, i) => v !== before[i]);
         if (didChange) {
@@ -307,9 +388,17 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       preStrokeSnapshotRef.current = workingPixelsRef.current.slice();
       lastCellRef.current = cell;
 
-      applyDrawAtCells([cell], tool);
+      applyDrawAtCells([cell], currentTool);
     },
-    [activeColor, applyDrawAtCells, getCellFromPointer, mirrorMode, onChange, pushUndo, tool]
+    [
+      applyDrawAtCells,
+      getCellFromPointer,
+      mirrorMode,
+      onChange,
+      pushUndo,
+      samplePixelWithShift,
+      setShiftPick,
+    ]
   );
 
   const handlePointerMove = useCallback(
@@ -317,18 +406,35 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
       const cell = getCellFromPointer(e.clientX, e.clientY);
       setHoverCell(cell);
 
+      if (isShiftPickingRef.current) {
+        if (e.pointerType === 'mouse' && !e.shiftKey) {
+          isShiftPickingRef.current = false;
+          lastPickedColorRef.current = null;
+          setShiftPick(false);
+          return;
+        }
+        if (!cell) return;
+        samplePixelWithShift(cell[0], cell[1], true);
+        return;
+      }
+
       if (!isDrawingRef.current || !cell) return;
-      if (tool !== 'pencil' && tool !== 'eraser') return;
+      const currentTool = toolRef.current;
+      if (currentTool !== 'pencil' && currentTool !== 'eraser') return;
 
       const prev = lastCellRef.current;
       const points = prev ? getLinePoints(prev[0], prev[1], cell[0], cell[1]) : [cell];
       lastCellRef.current = cell;
-      applyDrawAtCells(points, tool);
+      applyDrawAtCells(points, currentTool);
     },
-    [applyDrawAtCells, getCellFromPointer, tool]
+    [applyDrawAtCells, getCellFromPointer, samplePixelWithShift, setShiftPick]
   );
 
   const finishStroke = useCallback(() => {
+    if (isShiftPickingRef.current) {
+      isShiftPickingRef.current = false;
+      lastPickedColorRef.current = null;
+    }
     if (!isDrawingRef.current) return;
     isDrawingRef.current = false;
     lastCellRef.current = null;
@@ -339,6 +445,71 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
     preStrokeSnapshotRef.current = null;
     strokeChangedRef.current = false;
   }, [pushUndo]);
+
+  // Hold Shift on keyboard to temporarily switch to Pick (eyedropper) mode,
+  // returning to the previous drawing tool when Shift is released.
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        if (isShiftPickActiveRef.current) {
+          isShiftPickingRef.current = false;
+          lastPickedColorRef.current = null;
+          setShiftPick(false);
+        }
+        return;
+      }
+
+      if (e.key !== 'Shift') return;
+      if (isTextOrSliderTarget(e.target) || hasOpenModalDialog()) return;
+
+      if (isDrawingRef.current) {
+        finishStroke();
+      }
+      setShiftPick(true);
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift' && !e.shiftKey) {
+        isShiftPickingRef.current = false;
+        lastPickedColorRef.current = null;
+        setShiftPick(false);
+      }
+    };
+
+    const clearShiftPick = () => {
+      if (isShiftPickActiveRef.current || isShiftPickingRef.current) {
+        isShiftPickingRef.current = false;
+        lastPickedColorRef.current = null;
+        setShiftPick(false);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        clearShiftPick();
+      }
+    };
+
+    const handleFocusIn = (e: FocusEvent) => {
+      if (isShiftPickActiveRef.current && isTextOrSliderTarget(e.target)) {
+        clearShiftPick();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', clearShiftPick);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('focusin', handleFocusIn);
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', clearShiftPick);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('focusin', handleFocusIn);
+    };
+  }, [finishStroke, setShiftPick]);
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
@@ -548,9 +719,9 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
                 userSelect: 'none',
                 WebkitUserSelect: 'none',
                 cursor:
-                  tool === 'eraser'
+                  effectiveTool === 'eraser'
                     ? 'cell'
-                    : tool === 'eyedropper'
+                    : effectiveTool === 'eyedropper'
                     ? 'copy'
                     : 'crosshair',
                 position: 'relative',
@@ -563,6 +734,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
                   hoverCell !== null &&
                   ((hoverCell[0] === x && hoverCell[1] === y) ||
                     (mirrorMode &&
+                      effectiveTool !== 'eyedropper' &&
                       GRID_SIZE - 1 - hoverCell[0] === x &&
                       hoverCell[1] === y));
 
@@ -617,8 +789,13 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
           >
             <span>
               Tool:{' '}
-              <strong style={{ color: '#ffdd57', textTransform: 'capitalize' }}>
-                {tool}
+              <strong
+                style={{
+                  color: isShiftPickActive ? '#55ffff' : '#ffdd57',
+                  textTransform: isShiftPickActive ? 'none' : 'capitalize',
+                }}
+              >
+                {isShiftPickActive ? 'Pick (Shift)' : effectiveTool}
               </strong>
               {mirrorMode ? ' · 🪞 Mirror' : ''}
             </span>
@@ -642,7 +819,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
           >
             <div className="cf-tool-grid">
               {toolButtons.map((tb) => {
-                const isActive = tool === tb.id;
+                const isActive = effectiveTool === tb.id;
                 return (
                   <button
                     key={tb.id}
@@ -663,7 +840,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
                       outline: isActive ? '2px solid #fff' : 'none',
                     }}
                     aria-pressed={isActive}
-                    title={tb.label}
+                    title={tb.id === 'eyedropper' ? 'Pick color (Hold Shift)' : tb.label}
                   >
                     <span style={{ fontSize: '15px', lineHeight: 1 }}>{tb.icon}</span>
                     <span>{tb.label}</span>
@@ -861,7 +1038,7 @@ export const PixelCanvas: React.FC<PixelCanvasProps> = ({
             <div className="cf-swatch-grid">
               {currentPalette?.colors.map((hex) => {
                 const isSelected =
-                  activeColor.toLowerCase() === hex.toLowerCase() && tool !== 'eraser';
+                  activeColor.toLowerCase() === hex.toLowerCase() && effectiveTool !== 'eraser';
                 return (
                   <button
                     key={hex}
