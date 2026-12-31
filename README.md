@@ -31,6 +31,21 @@ npm run preview
 
 ---
 
+## Testing
+
+CraftForge uses **Vitest**, **jsdom**, and **React Testing Library** with automated CI checks in `.github/workflows/test.yml`.
+
+```bash
+npm test                # Run the full test suite once
+npm run test:watch      # Run tests in watch mode during development
+npm run test:coverage   # Run tests with v8 code coverage report
+npm run check           # Run tests and production build (npm test && npm run build)
+```
+
+**Testing Policy:** Every new feature, component, store change, or bug fix must include passing automated tests, and both `npm test` and `npm run build` must pass before merging. See [AGENTS.md](./AGENTS.md) for full contributor guidelines.
+
+---
+
 ## Optional: Free Live Sync Across Two Devices (Firebase Firestore)
 
 CraftForge uses the Firestore REST API — no server or paid plan required!
