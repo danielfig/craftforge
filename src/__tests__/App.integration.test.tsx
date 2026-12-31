@@ -95,7 +95,7 @@ describe('App full gameplay integration tests', () => {
   });
 
   it(
-    'Journey 2: Studio template + tint -> save unpublished draft -> edit -> hidden from other players -> publish',
+    'Journey 2: Studio auto-saves on first edit -> persists as unpublished item -> edit -> hidden from other players -> delete & publish flows',
     async () => {
       const user = userEvent.setup();
       render(<App />);
@@ -109,11 +109,14 @@ describe('App full gameplay integration tests', () => {
       });
       expect(await screen.findByText('REALM: CRAFTWORLD')).toBeInTheDocument();
 
-      // Pick a template (Diamond Spear) and tint it Ruby
+      // Verify zero Save Draft button and single Publish It CTA
+      expect(screen.queryByRole('button', { name: /Save Draft/i })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Publish It/i })).toBeInTheDocument();
+
+      // Pick a template (Diamond Spear) and tint it Ruby -> auto-saves into an unpublished item
       await user.click(screen.getByRole('button', { name: /Diamond Spear/i }));
       await user.click(screen.getByRole('button', { name: /Tint Ruby/i }));
 
-      // Customize name & description, then save as unpublished draft
       const itemNameInput = screen.getByLabelText(/ITEM NAME/i);
       await user.clear(itemNameInput);
       await user.type(itemNameInput, 'Ruby Dragon Spear');
@@ -121,23 +124,31 @@ describe('App full gameplay integration tests', () => {
       const descInput = screen.getByLabelText(/WHAT DOES IT DO/i);
       await user.type(descInput, 'Launches fiery ruby bolts!');
 
-      await user.click(screen.getByRole('button', { name: /Save Draft/i }));
-
-      // Open Shared Chest and verify unpublished draft is visible with Edit & Publish controls
+      // Switching tabs synchronously flushes auto-save; open Shared Chest and verify unpublished item exists
       await user.click(screen.getByRole('button', { name: /Shared Chest/i }));
       expect(await screen.findByText('Ruby Dragon Spear')).toBeInTheDocument();
       expect(screen.getByText('🔒 UNPUBLISHED')).toBeInTheDocument();
 
-      // Edit the draft back in Item Studio
+      // Reopen in Item Studio via Edit -> auto-saves edits in place (no manual Save Changes button)
       await user.click(screen.getByRole('button', { name: '✏️ Edit' }));
-      expect(await screen.findByText(/Editing Saved Item/i)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Save Changes/i })).not.toBeInTheDocument();
       const editNameInput = screen.getByLabelText(/ITEM NAME/i);
       expect(editNameInput).toHaveValue('Ruby Dragon Spear');
       await user.clear(editNameInput);
       await user.type(editNameInput, 'Super Ruby Spear');
-      await user.click(screen.getByRole('button', { name: /Save Changes/i }));
 
-      // Switch to second player Bob -> verify Alice's unpublished draft is NOT visible anywhere
+      // Start a second unpublished item via + New Item and delete it from Item Studio
+      await user.click(screen.getByRole('button', { name: /New Item/i }));
+      await user.type(screen.getByLabelText(/ITEM NAME/i), 'Scrap Throwaway');
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /Delete Item/i })).toBeInTheDocument();
+      });
+      await user.click(screen.getByRole('button', { name: /Delete Item/i }));
+      const deleteDialog = screen.getByRole('dialog');
+      await user.click(within(deleteDialog).getByRole('button', { name: /Yes, Delete/i }));
+      expect(await screen.findByRole('status')).toHaveTextContent(/Deleted "Scrap Throwaway"/i);
+
+      // Switch to second player Bob -> verify Alice's unpublished item is NOT visible anywhere
       await user.click(screen.getByRole('button', { name: /Log Out/i }));
       await loginThroughGate(user, {
         name: 'Bob',
@@ -149,6 +160,7 @@ describe('App full gameplay integration tests', () => {
 
       await user.click(screen.getByRole('button', { name: /Shared Chest/i }));
       expect(screen.queryByText('Super Ruby Spear')).not.toBeInTheDocument();
+      expect(screen.queryByText('Scrap Throwaway')).not.toBeInTheDocument();
 
       await user.click(screen.getByRole('button', { name: /Vote on Items/i }));
       expect(screen.queryByText('Super Ruby Spear')).not.toBeInTheDocument();
@@ -163,15 +175,16 @@ describe('App full gameplay integration tests', () => {
       });
       await user.click(screen.getByRole('button', { name: /Shared Chest/i }));
       expect(await screen.findByText('Super Ruby Spear')).toBeInTheDocument();
+      expect(screen.queryByText('Scrap Throwaway')).not.toBeInTheDocument();
 
       await user.click(screen.getByRole('button', { name: '🚀 Publish' }));
-      await user.click(screen.getByRole('button', { name: '✓ Confirm Publish' }));
+      await user.click(screen.getByRole('button', { name: '✓ Publish' }));
 
-      // Published toast appears and draft badge/edit action disappear
+      // Published toast appears and unpublished badge disappears
       expect(await screen.findByRole('status')).toHaveTextContent(/Published "Super Ruby Spear"/i);
       expect(screen.queryByText('🔒 UNPUBLISHED')).not.toBeInTheDocument();
     },
-    15_000
+    20_000
   );
 
   it(
@@ -258,15 +271,15 @@ describe('App full gameplay integration tests', () => {
       expect(await screen.findByText(/CRAFTER REVEALED!/i)).toBeInTheDocument();
       expect(screen.getAllByText(/Crafted by Alice/i).length).toBeGreaterThanOrEqual(1);
 
-      // Bob crafts and publishes his own item directly via Publish Item modal
+      // Bob crafts and publishes his own item directly via Publish It modal
       await user.click(screen.getByRole('button', { name: /Item Studio/i }));
       await user.click(screen.getByRole('button', { name: 'Diamond Sword' }));
       const bobNameInput = screen.getByLabelText(/ITEM NAME/i);
       await user.clear(bobNameInput);
       await user.type(bobNameInput, 'Bob Iron Blade');
-      await user.click(screen.getByRole('button', { name: /Publish Item/i }));
+      await user.click(screen.getByRole('button', { name: /Publish It/i }));
       const publishDialog = screen.getByRole('dialog', { name: /PUBLISH TO REALM/i });
-      await user.click(within(publishDialog).getByRole('button', { name: /Yes, Publish Now!/i }));
+      await user.click(within(publishDialog).getByRole('button', { name: /Yes, Publish It!/i }));
 
       // Switch to Alice and vote 6/10 on Bob Iron Blade
       await user.click(screen.getByRole('button', { name: /Log Out/i }));

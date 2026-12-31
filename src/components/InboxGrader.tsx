@@ -11,6 +11,7 @@ import {
 import { AVATARS, renderPixelsToDataUrl } from '../assets/textures';
 import {
   MAX_VOTE_CHANGES,
+  canDeleteItem,
   canEditItem,
   canPlayerChangeVote,
   canPublishItem,
@@ -18,10 +19,12 @@ import {
   canVoteOnItem,
   formatAverageScore,
   getItemAverageGrade,
+  getItemDisplayName,
   getItemVotes,
   isDemoItem,
   isItemPublished,
   isItemVisibleToPlayer,
+  validateItemForPublish,
 } from '../store/itemStore';
 import { playSound } from '../utils/sounds';
 
@@ -32,6 +35,7 @@ export interface InboxGraderProps {
   onGradeItem: (itemId: string, grade: number, comment: string) => void;
   onEditItem?: (itemId: string) => void;
   onPublishItem?: (itemId: string) => void;
+  onDeleteItem?: (itemId: string) => void;
   initialFilter?: InboxQueueFilter;
   initialSelectedItemId?: string | null;
   voteDrafts?: Record<string, VoteDraft>;
@@ -114,6 +118,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   onGradeItem,
   onEditItem,
   onPublishItem,
+  onDeleteItem,
   initialFilter,
   initialSelectedItemId,
   voteDrafts,
@@ -162,6 +167,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   const [selectedGrade, setSelectedGrade] = useState<number | null>(null);
   const [comment, setComment] = useState<string>('');
   const [confirmPublishItemId, setConfirmPublishItemId] = useState<string | null>(null);
+  const [confirmDeleteItemId, setConfirmDeleteItemId] = useState<string | null>(null);
   const [justVotedItemId, setJustVotedItemId] = useState<string | null>(null);
   const benchRef = useRef<HTMLDivElement | null>(null);
   const voteDraftsRef = useRef(voteDrafts);
@@ -225,9 +231,10 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
     return filteredItems.find((item) => item.id === selectedItemId) || filteredItems[0] || null;
   }, [filteredItems, selectedItemId, justVotedItemId, visibleQueueItems]);
 
-  // Reset publish confirmation whenever selected item or active player changes
+  // Reset publish/delete confirmations whenever selected item or active player changes
   useEffect(() => {
     setConfirmPublishItemId(null);
+    setConfirmDeleteItemId(null);
   }, [selectedItem?.id, currentPlayerId]);
 
   const isSelectedPublished = Boolean(selectedItem && isItemPublished(selectedItem));
@@ -243,6 +250,16 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   const canEditSelected = Boolean(selectedItem && canEditItem(selectedItem, currentPlayerId));
   const canPublishSelected = Boolean(
     selectedItem && canPublishItem(selectedItem, currentPlayerId)
+  );
+  const canDeleteSelected = Boolean(
+    selectedItem && canDeleteItem(selectedItem, currentPlayerId)
+  );
+  const selectedPublishCheck = useMemo(
+    () =>
+      selectedItem && !isSelectedPublished
+        ? validateItemForPublish(selectedItem)
+        : { valid: true, missingArt: false, missingName: false },
+    [selectedItem, isSelectedPublished]
   );
   const myExistingVote = isSelectedPublished ? selectedVotes[currentPlayerId] : undefined;
   const canVoteOrChange = canVoteSelected && canPlayerChangeVote(myExistingVote);
@@ -313,6 +330,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
   const handleSelectItem = (itemId: string) => {
     playSound('chest');
     setConfirmPublishItemId(null);
+    setConfirmDeleteItemId(null);
     setJustVotedItemId(null);
     setSelectedItemId(itemId);
     onSelectedItemChange?.(itemId);
@@ -446,6 +464,14 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
           flex-direction: column;
           gap: 10px;
         }
+        .cf-delete-confirm-box {
+          background-color: rgba(44, 10, 14, 0.95);
+          border: 2px solid #ff5555;
+          padding: 14px 16px;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
         @media (min-width: 900px) {
           .cf-inbox-split {
             grid-template-columns: minmax(320px, 400px) minmax(0, 1fr);
@@ -564,8 +590,8 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
               maxWidth: '500px',
             }}
           >
-            Head to the Item Studio and craft your first item — you can save and vote on it even
-            solo!
+            Head to the Item Studio and craft your first item — your work auto-saves privately
+            until you publish it!
           </p>
         </div>
       ) : (
@@ -588,6 +614,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   onClick={() => {
                     playSound('click');
                     setConfirmPublishItemId(null);
+                    setConfirmDeleteItemId(null);
                     setJustVotedItemId(null);
                     setQueueFilter(tab.id);
                     onFilterChange?.(tab.id);
@@ -785,16 +812,25 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                             overflow: 'hidden',
                           }}
                         >
-                          <img
-                            src={previewUrls[item.id]}
-                            alt={item.name}
-                            className="mc-pixelated"
-                            style={{
-                              width: '60px',
-                              height: '60px',
-                              imageRendering: 'pixelated',
-                            }}
-                          />
+                          {item.pixels.some((p) => p !== '') ? (
+                            <img
+                              src={previewUrls[item.id]}
+                              alt={getItemDisplayName(item)}
+                              className="mc-pixelated"
+                              style={{
+                                width: '60px',
+                                height: '60px',
+                                imageRendering: 'pixelated',
+                              }}
+                            />
+                          ) : (
+                            <span
+                              aria-label="No pixel art yet"
+                              style={{ fontSize: '1.85rem', lineHeight: 1, opacity: 0.9 }}
+                            >
+                              ✏️
+                            </span>
+                          )}
                         </div>
 
                         <div style={{ flex: 1, minWidth: 0 }}>
@@ -810,7 +846,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                               textOverflow: 'ellipsis',
                             }}
                           >
-                            {item.name}
+                            {getItemDisplayName(item)}
                           </div>
                           <div
                             style={{
@@ -957,7 +993,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                   }}
                 >
                   {!isSelectedPublished
-                    ? '🔒 UNPUBLISHED DRAFT'
+                    ? '🔒 UNPUBLISHED ITEM'
                     : isSelectedCreator
                       ? '📊 YOUR ITEM STATS'
                       : '0–10 VOTING BENCH'}
@@ -1090,16 +1126,25 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                     margin: '0 auto',
                   }}
                 >
-                  <img
-                    src={previewUrls[selectedItem.id]}
-                    alt={selectedItem.name}
-                    className="mc-pixelated"
-                    style={{
-                      width: '128px',
-                      height: '128px',
-                      imageRendering: 'pixelated',
-                    }}
-                  />
+                  {selectedItem.pixels.some((p) => p !== '') ? (
+                    <img
+                      src={previewUrls[selectedItem.id]}
+                      alt={getItemDisplayName(selectedItem)}
+                      className="mc-pixelated"
+                      style={{
+                        width: '128px',
+                        height: '128px',
+                        imageRendering: 'pixelated',
+                      }}
+                    />
+                  ) : (
+                    <span
+                      aria-label="No pixel art yet"
+                      style={{ fontSize: '3.2rem', lineHeight: 1, opacity: 0.9 }}
+                    >
+                      ✏️
+                    </span>
+                  )}
                 </div>
 
                 <div
@@ -1119,7 +1164,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                       lineHeight: 1.35,
                     }}
                   >
-                    {selectedItem.name}
+                    {getItemDisplayName(selectedItem)}
                   </div>
                   <div
                     style={{
@@ -1228,7 +1273,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
               </div>
 
               {!isSelectedPublished ? (
-                /* Unpublished Private Draft Panel (no voting controls; creator can Edit or Publish) */
+                /* Unpublished Private Item Panel (no voting controls; creator can Edit, Publish, or Delete) */
                 <div className="cf-inbox-unpublished-panel">
                   <div
                     style={{
@@ -1246,7 +1291,7 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                         color: '#ffe28a',
                       }}
                     >
-                      🔒 UNPUBLISHED — PRIVATE DRAFT
+                      🔒 UNPUBLISHED ITEM — PRIVATE
                     </span>
                     <span className="mc-badge cf-inbox-private-badge">NOT OPEN FOR VOTING</span>
                   </div>
@@ -1266,9 +1311,29 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                     locked.
                   </p>
 
-                  {((canEditSelected && onEditItem) || (canPublishSelected && onPublishItem)) &&
+                  {!selectedPublishCheck.valid && (
+                    <div
+                      role="status"
+                      style={{
+                        padding: '8px 12px',
+                        backgroundColor: 'rgba(66, 38, 10, 0.85)',
+                        border: '2px solid #f0b429',
+                        fontFamily: "'VT323', monospace",
+                        fontSize: '1.22rem',
+                        color: '#ffe8a3',
+                        lineHeight: 1.25,
+                      }}
+                    >
+                      ⚠️ {selectedPublishCheck.error}
+                    </div>
+                  )}
+
+                  {((canEditSelected && onEditItem) ||
+                    (canPublishSelected && onPublishItem) ||
+                    (canDeleteSelected && onDeleteItem)) &&
                     (confirmPublishItemId === selectedItem.id &&
                     canPublishSelected &&
+                    selectedPublishCheck.valid &&
                     onPublishItem ? (
                       <div className="cf-inbox-publish-confirm">
                         <div
@@ -1289,8 +1354,9 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                             lineHeight: 1.25,
                           }}
                         >
-                          Once you publish &ldquo;{selectedItem.name}&rdquo;, everyone in your Realm
-                          can see and vote on it, and editing is no longer possible.
+                          Once you publish &ldquo;{getItemDisplayName(selectedItem)}&rdquo;,
+                          everyone in your Realm can see and vote on it, and editing is no longer
+                          possible.
                         </p>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
                           <button
@@ -1326,6 +1392,65 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                           </button>
                         </div>
                       </div>
+                    ) : confirmDeleteItemId === selectedItem.id &&
+                      canDeleteSelected &&
+                      onDeleteItem ? (
+                      <div className="cf-delete-confirm-box">
+                        <div
+                          style={{
+                            fontFamily: "'Silkscreen', monospace",
+                            fontSize: '0.78rem',
+                            color: '#ff7777',
+                          }}
+                        >
+                          🗑️ CONFIRM DELETE?
+                        </div>
+                        <p
+                          style={{
+                            margin: 0,
+                            fontFamily: "'VT323', monospace",
+                            fontSize: '1.25rem',
+                            color: '#ffd0d0',
+                            lineHeight: 1.25,
+                          }}
+                        >
+                          Permanently delete &ldquo;{getItemDisplayName(selectedItem)}&rdquo;? This
+                          cannot be undone.
+                        </p>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                          <button
+                            type="button"
+                            className="mc-btn mc-btn-red"
+                            onClick={() => {
+                              playSound('erase');
+                              setConfirmDeleteItemId(null);
+                              onDeleteItem(selectedItem.id);
+                            }}
+                            style={{
+                              flex: '1 1 180px',
+                              minHeight: '48px',
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            🗑️ Yes, Delete
+                          </button>
+                          <button
+                            type="button"
+                            className="mc-btn"
+                            onClick={() => {
+                              playSound('click');
+                              setConfirmDeleteItemId(null);
+                            }}
+                            style={{
+                              flex: '0 1 auto',
+                              minHeight: '48px',
+                              fontSize: '0.8rem',
+                            }}
+                          >
+                            Keep Item
+                          </button>
+                        </div>
+                      </div>
                     ) : (
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
                         {canEditSelected && onEditItem && (
@@ -1335,10 +1460,11 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                             onClick={() => {
                               playSound('click');
                               setConfirmPublishItemId(null);
+                              setConfirmDeleteItemId(null);
                               onEditItem(selectedItem.id);
                             }}
                             style={{
-                              flex: '1 1 180px',
+                              flex: '1 1 150px',
                               minHeight: '48px',
                               fontSize: '0.82rem',
                             }}
@@ -1349,18 +1475,44 @@ export const InboxGrader: React.FC<InboxGraderProps> = ({
                         {canPublishSelected && onPublishItem && (
                           <button
                             type="button"
+                            disabled={!selectedPublishCheck.valid}
+                            title={
+                              selectedPublishCheck.valid
+                                ? 'Publish to your Realm'
+                                : selectedPublishCheck.error
+                            }
                             className="mc-btn mc-btn-green"
                             onClick={() => {
+                              if (!selectedPublishCheck.valid) return;
                               playSound('click');
+                              setConfirmDeleteItemId(null);
                               setConfirmPublishItemId(selectedItem.id);
                             }}
                             style={{
-                              flex: '1 1 180px',
+                              flex: '1 1 150px',
                               minHeight: '48px',
                               fontSize: '0.82rem',
                             }}
                           >
                             🚀 Publish Item
+                          </button>
+                        )}
+                        {canDeleteSelected && onDeleteItem && (
+                          <button
+                            type="button"
+                            className="mc-btn mc-btn-red"
+                            onClick={() => {
+                              playSound('click');
+                              setConfirmPublishItemId(null);
+                              setConfirmDeleteItemId(selectedItem.id);
+                            }}
+                            style={{
+                              flex: '0 1 auto',
+                              minHeight: '48px',
+                              fontSize: '0.82rem',
+                            }}
+                          >
+                            🗑️ Delete
                           </button>
                         )}
                       </div>

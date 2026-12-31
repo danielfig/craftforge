@@ -1,24 +1,26 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { COLOR_PALETTES } from '../../assets/templates';
-import type { StudioDraft, VoteDraft, WorkspaceScreenState } from '../../types';
+import type { StudioEditorPrefs, VoteDraft, WorkspaceScreenState } from '../../types';
 import {
   MAX_RECENT_COLORS,
   RECENT_PALETTE_IDX,
   addRecentColor,
-  clearStudioDraft,
+  clearStudioItemHistory,
+  consumeLegacyStudioDraft,
   createBlankPixels,
-  createDefaultStudioDraft,
+  createDefaultStudioEditorPrefs,
   createDefaultWorkspaceScreenState,
   getWorkspaceDraftKey,
-  hasStudioDraftContent,
   loadRecentColors,
-  loadStudioDraft,
+  loadStudioEditorPrefs,
+  loadStudioItemHistory,
   loadWorkspaceScreenState,
   normalizeDraftPixels,
   normalizeHexColorValue,
   normalizeRecentColors,
   saveRecentColors,
-  saveStudioDraft,
+  saveStudioEditorPrefs,
+  saveStudioItemHistory,
   saveWorkspaceScreenState,
 } from '../draftStore';
 
@@ -42,7 +44,7 @@ describe('draftStore', () => {
     });
   });
 
-  describe('pixel & draft helpers', () => {
+  describe('pixel helpers', () => {
     it('createBlankPixels creates a fresh 256-cell transparent grid', () => {
       const a = createBlankPixels();
       const b = createBlankPixels();
@@ -70,124 +72,121 @@ describe('draftStore', () => {
       expect(normalizedLong).toHaveLength(256);
       expect(normalizedLong[255]).toBe('#112233');
     });
-
-    it('hasStudioDraftContent detects pixels, name, description, or enchantment', () => {
-      const blank = createDefaultStudioDraft();
-      expect(hasStudioDraftContent(blank)).toBe(false);
-      expect(hasStudioDraftContent({ ...blank, name: '   ', description: '\t\n' })).toBe(false);
-
-      const withPixel = { ...blank, pixels: ['#123456', ...blank.pixels.slice(1)] };
-      expect(hasStudioDraftContent(withPixel)).toBe(true);
-      expect(hasStudioDraftContent({ ...blank, name: 'Ruby Blade' })).toBe(true);
-      expect(hasStudioDraftContent({ ...blank, description: 'Glows in the dark' })).toBe(true);
-      expect(hasStudioDraftContent({ ...blank, enchanted: true })).toBe(true);
-    });
   });
 
-  describe('studio draft persistence', () => {
-    it('saves, loads, overwrites, isolates per workspace, and clears studio drafts', () => {
+  describe('studio editor prefs persistence', () => {
+    it('saves, loads, overwrites, and isolates editor prefs per workspace', () => {
       const keyA = getWorkspaceDraftKey('REALMA', 'hash1', 'p1');
       const keyB = getWorkspaceDraftKey('REALMA', 'hash1', 'p2');
 
-      expect(loadStudioDraft(keyA)).toEqual(createDefaultStudioDraft());
+      expect(loadStudioEditorPrefs(keyA)).toEqual(createDefaultStudioEditorPrefs());
 
-      const pixels = createBlankPixels();
-      pixels[0] = '#4de8e8';
-      pixels[255] = '#ff0000';
-
-      const draftA: StudioDraft = {
-        ...createDefaultStudioDraft(),
-        pixels,
-        name: 'Frost Spear',
-        description: 'Chills enemies on hit.',
-        category: 'weapon',
-        rarity: 'legendary',
-        enchanted: true,
+      const prefsA: StudioEditorPrefs = {
+        version: 1,
         tool: 'fill',
         selectedPaletteIdx: 2,
         activeColor: '#ff0000',
+        recentColors: ['#ff0000', '#00ff00'],
         mirrorMode: true,
         showGrid: false,
-        undoStack: [createBlankPixels()],
-        redoStack: [pixels],
         updatedAt: 123456,
       };
 
-      expect(saveStudioDraft(keyA, draftA)).toBe(true);
-      expect(loadStudioDraft(keyA)).toEqual(draftA);
-      // Isolated from keyB
-      expect(loadStudioDraft(keyB)).toEqual(createDefaultStudioDraft());
+      expect(saveStudioEditorPrefs(keyA, prefsA)).toBe(true);
+      expect(loadStudioEditorPrefs(keyA)).toEqual(prefsA);
+      expect(loadStudioEditorPrefs(keyB)).toEqual(createDefaultStudioEditorPrefs());
 
-      // Overwrite existing draft
-      const updated = { ...draftA, name: 'Frost Spear v2', updatedAt: 999999 };
-      expect(saveStudioDraft(keyA, updated)).toBe(true);
-      expect(loadStudioDraft(keyA).name).toBe('Frost Spear v2');
-
-      // Clear draft
-      clearStudioDraft(keyA);
-      expect(loadStudioDraft(keyA)).toEqual(createDefaultStudioDraft());
+      // Overwrite
+      expect(saveStudioEditorPrefs(keyA, { ...prefsA, tool: 'eraser', updatedAt: 999999 })).toBe(
+        true
+      );
+      expect(loadStudioEditorPrefs(keyA).tool).toBe('eraser');
     });
 
-    it('sanitizes corrupted JSON, invalid enums, out-of-range fields, and oversized history/text', () => {
+    it('sanitizes corrupted JSON, invalid enums, and out-of-range fields and handles storage errors', () => {
       const key = 'REALM::p1';
-      localStorage.setItem(`craftforge_studio_draft_v1:${key}`, '{invalid-json');
-      expect(loadStudioDraft(key)).toEqual(createDefaultStudioDraft());
+      localStorage.setItem(`craftforge_studio_prefs_v1:${key}`, '{invalid-json');
+      expect(loadStudioEditorPrefs(key)).toEqual(createDefaultStudioEditorPrefs());
 
-      localStorage.setItem(`craftforge_studio_draft_v1:${key}`, 'null');
-      expect(loadStudioDraft(key)).toEqual(createDefaultStudioDraft());
-
-      const hugeHistory = Array.from({ length: 30 }, (_, i) => {
-        const frame = createBlankPixels();
-        frame[0] = `#${String(i).padStart(6, '0')}`;
-        return frame;
-      });
+      localStorage.setItem(`craftforge_studio_prefs_v1:${key}`, 'null');
+      expect(loadStudioEditorPrefs(key)).toEqual(createDefaultStudioEditorPrefs());
 
       localStorage.setItem(
-        `craftforge_studio_draft_v1:${key}`,
+        `craftforge_studio_prefs_v1:${key}`,
         JSON.stringify({
-          pixels: ['#abcdef'],
-          name: 'A'.repeat(100),
-          description: 'B'.repeat(400),
-          category: 'not-a-category',
-          rarity: 'mythic',
-          enchanted: 1,
           tool: 'laser',
           selectedPaletteIdx: 999,
           activeColor: 'not-hex',
           mirrorMode: 'yes',
           showGrid: 'not-bool',
-          undoStack: [...hugeHistory, 'invalid-frame'],
-          redoStack: 'not-array',
           updatedAt: Number.POSITIVE_INFINITY,
         })
       );
 
-      const loaded = loadStudioDraft(key);
-      expect(loaded.name).toHaveLength(40);
-      expect(loaded.description).toHaveLength(220);
-      expect(loaded.category).toBe('weapon');
-      expect(loaded.rarity).toBe('rare');
+      const loaded = loadStudioEditorPrefs(key);
       expect(loaded.tool).toBe('pencil');
-      expect(loaded.enchanted).toBe(true);
+      expect(loaded.selectedPaletteIdx).toBeGreaterThanOrEqual(0);
+      expect(loaded.activeColor).toMatch(/^#[0-9a-fA-F]{6}$/);
       expect(loaded.mirrorMode).toBe(true);
       expect(loaded.showGrid).toBe(true);
-      expect(loaded.activeColor).toMatch(/^#[0-9a-fA-F]{6}$/);
-      expect(loaded.selectedPaletteIdx).toBeGreaterThanOrEqual(0);
-      expect(loaded.undoStack).toHaveLength(20);
-      expect(loaded.undoStack[0][0]).toBe('#000010');
-      expect(loaded.undoStack[19][0]).toBe('#000029');
-      expect(loaded.redoStack).toEqual([]);
       expect(loaded.updatedAt).toBe(0);
+
+      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        throw new Error('QuotaExceededError');
+      });
+      expect(saveStudioEditorPrefs(key, createDefaultStudioEditorPrefs())).toBe(false);
+    });
+  });
+
+  describe('per-item studio history persistence', () => {
+    it('saves, loads, caps at 20 frames per stack and 5 most recent items, and clears cleanly', () => {
+      const key = 'REALM::p1';
+      expect(loadStudioItemHistory(key, 'missing')).toEqual({
+        undoStack: [],
+        redoStack: [],
+        updatedAt: 0,
+      });
+
+      const makeFrames = (count: number) =>
+        Array.from({ length: count }, (_, i) => {
+          const frame = createBlankPixels();
+          frame[0] = `#${String(i).padStart(6, '0')}`;
+          return frame;
+        });
+
+      for (let i = 1; i <= 7; i++) {
+        expect(
+          saveStudioItemHistory(key, `item-${i}`, {
+            undoStack: makeFrames(25),
+            redoStack: makeFrames(22),
+            updatedAt: i * 100,
+          })
+        ).toBe(true);
+      }
+
+      // Oldest 2 items pruned (max 5 items)
+      expect(loadStudioItemHistory(key, 'item-1').undoStack).toHaveLength(0);
+      expect(loadStudioItemHistory(key, 'item-2').undoStack).toHaveLength(0);
+
+      // Newest items kept, stacks capped to last 20 frames
+      const item7 = loadStudioItemHistory(key, 'item-7');
+      expect(item7.undoStack).toHaveLength(20);
+      expect(item7.undoStack[0][0]).toBe('#000005');
+      expect(item7.undoStack[19][0]).toBe('#000024');
+      expect(item7.redoStack).toHaveLength(20);
+      expect(item7.redoStack[0][0]).toBe('#000002');
+
+      // Clearing removes only the targeted item
+      clearStudioItemHistory(key, 'item-7');
+      expect(loadStudioItemHistory(key, 'item-7').undoStack).toHaveLength(0);
+      expect(loadStudioItemHistory(key, 'item-6').undoStack).toHaveLength(20);
     });
 
-    it('falls back to saving without undo/redo history on storage quota error, and returns false if both fail', () => {
+    it('falls back to saving only the active item on storage quota error and swallows clear errors', () => {
       const key = 'REALM::p1';
-      const draft: StudioDraft = {
-        ...createDefaultStudioDraft(),
-        name: 'Quota Item',
-        undoStack: [createBlankPixels(), createBlankPixels()],
-        redoStack: [createBlankPixels()],
-      };
+      const frame = createBlankPixels();
+      frame[0] = '#112233';
+      saveStudioItemHistory(key, 'item-old', { undoStack: [frame], redoStack: [], updatedAt: 10 });
 
       const originalSetItem = Storage.prototype.setItem;
       let calls = 0;
@@ -203,35 +202,116 @@ describe('draftStore', () => {
         originalSetItem.call(this, k, v);
       });
 
-      expect(saveStudioDraft(key, draft)).toBe(true);
+      expect(
+        saveStudioItemHistory(key, 'item-new', { undoStack: [frame], redoStack: [], updatedAt: 20 })
+      ).toBe(true);
       expect(calls).toBe(2);
-      const loaded = loadStudioDraft(key);
-      expect(loaded.name).toBe('Quota Item');
-      expect(loaded.undoStack).toEqual([]);
-      expect(loaded.redoStack).toEqual([]);
+      expect(loadStudioItemHistory(key, 'item-new').undoStack).toHaveLength(1);
+      expect(loadStudioItemHistory(key, 'item-old').undoStack).toHaveLength(0);
 
-      // Both attempts throw -> returns false
       vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
         throw new Error('QuotaExceededError');
       });
-      expect(saveStudioDraft(key, draft)).toBe(false);
+      expect(
+        saveStudioItemHistory(key, 'item-fail', { undoStack: [frame], redoStack: [], updatedAt: 30 })
+      ).toBe(false);
 
-      // clearStudioDraft swallows storage error
       vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => {
         throw new Error('SecurityError');
       });
-      expect(() => clearStudioDraft(key)).not.toThrow();
+      expect(() => clearStudioItemHistory(key, 'item-new')).not.toThrow();
+    });
+  });
+
+  describe('legacy studio draft migration (consumeLegacyStudioDraft)', () => {
+    it('migrates draftable legacy draft + tool prefs once and is strictly idempotent under StrictMode', () => {
+      const key = 'REALM::p1';
+      const pixels = createBlankPixels();
+      pixels[3] = '#4de8e8';
+      const legacyKey = `craftforge_studio_draft_v1:${key}`;
+
+      localStorage.setItem(
+        legacyKey,
+        JSON.stringify({
+          version: 1,
+          pixels,
+          name: 'Legacy Frost Blade',
+          description: 'Old draft lore',
+          category: 'weapon',
+          rarity: 'epic',
+          enchanted: true,
+          tool: 'fill',
+          selectedPaletteIdx: 1,
+          activeColor: '#4de8e8',
+          mirrorMode: true,
+          showGrid: false,
+          undoStack: [createBlankPixels()],
+          redoStack: [pixels],
+          updatedAt: 555,
+        })
+      );
+
+      const migrated = consumeLegacyStudioDraft(key);
+      expect(migrated).not.toBeNull();
+      expect(migrated!.input).toEqual({
+        pixels,
+        name: 'Legacy Frost Blade',
+        description: 'Old draft lore',
+        category: 'weapon',
+        rarity: 'epic',
+        enchanted: true,
+      });
+      expect(migrated!.undoStack).toHaveLength(1);
+      expect(migrated!.redoStack).toHaveLength(1);
+      expect(migrated!.updatedAt).toBe(555);
+
+      // Legacy key removed synchronously so second call returns null
+      expect(localStorage.getItem(legacyKey)).toBeNull();
+      expect(consumeLegacyStudioDraft(key)).toBeNull();
+
+      // Tool prefs migrated
+      const prefs = loadStudioEditorPrefs(key);
+      expect(prefs.tool).toBe('fill');
+      expect(prefs.mirrorMode).toBe(true);
+      expect(prefs.showGrid).toBe(false);
+    });
+
+    it('drops blank or corrupted legacy drafts without creating an item', () => {
+      const key = 'REALM::p2';
+      const legacyKey = `craftforge_studio_draft_v1:${key}`;
+
+      localStorage.setItem(
+        legacyKey,
+        JSON.stringify({
+          version: 1,
+          pixels: createBlankPixels(),
+          name: '   ',
+          description: '',
+          category: 'armor',
+          rarity: 'legendary',
+          enchanted: false,
+          tool: 'eraser',
+        })
+      );
+      expect(consumeLegacyStudioDraft(key)).toBeNull();
+      expect(localStorage.getItem(legacyKey)).toBeNull();
+      expect(loadStudioEditorPrefs(key).tool).toBe('eraser');
+
+      localStorage.setItem(legacyKey, '{broken-json');
+      expect(consumeLegacyStudioDraft(key)).toBeNull();
+      expect(localStorage.getItem(legacyKey)).toBeNull();
     });
   });
 
   describe('workspace screen state persistence', () => {
-    it('saves and loads valid workspace screen state including player chest filters and vote drafts', () => {
+    it('saves and loads valid workspace screen state including activeStudioItemId, player chest filters, and vote drafts', () => {
       const key = 'REALM::p1';
       expect(loadWorkspaceScreenState(key)).toEqual(createDefaultWorkspaceScreenState());
 
       const state: WorkspaceScreenState = {
         version: 1,
         activeTab: 'chest',
+        activeStudioItemId: 'item-draft-99',
         inboxFilter: 'voted',
         inboxSelectedItemId: 'item-42',
         chestFilter: 'player:p2',
@@ -246,7 +326,7 @@ describe('draftStore', () => {
       expect(loadWorkspaceScreenState(key)).toEqual(state);
     });
 
-    it('sanitizes corrupted JSON, invalid filters/tabs, invalid vote drafts, and prunes to 50 newest drafts', () => {
+    it('defaults activeStudioItemId to null for older stored screen states and sanitizes corrupted data', () => {
       const key = 'REALM::p1';
       localStorage.setItem(`craftforge_screen_state_v1:${key}`, 'bad-json');
       expect(loadWorkspaceScreenState(key)).toEqual(createDefaultWorkspaceScreenState());
@@ -262,15 +342,14 @@ describe('draftStore', () => {
           updatedAt: i * 100,
         };
       }
-      // Empty draft (null score and blank comment) should be dropped
       manyDrafts['empty-draft'] = { score: null, comment: '   ', updatedAt: 999999 };
-      // Comment-only draft should be kept
       manyDrafts['comment-only'] = { score: null, comment: 'Thinking...', updatedAt: 999998 };
 
       localStorage.setItem(
         `craftforge_screen_state_v1:${key}`,
         JSON.stringify({
           activeTab: 'invalid',
+          activeStudioItemId: '   ',
           inboxFilter: 'unknown',
           inboxSelectedItemId: '   ',
           chestFilter: 'player:   ',
@@ -286,6 +365,7 @@ describe('draftStore', () => {
 
       const loaded = loadWorkspaceScreenState(key);
       expect(loaded.activeTab).toBe('studio');
+      expect(loaded.activeStudioItemId).toBeNull();
       expect(loaded.inboxFilter).toBeUndefined();
       expect(loaded.inboxSelectedItemId).toBeNull();
       expect(loaded.chestFilter).toBe('all');
@@ -305,7 +385,6 @@ describe('draftStore', () => {
         comment: 'C'.repeat(120),
         updatedAt: 5900,
       });
-      // Oldest drafts pruned
       expect(loaded.voteDrafts['item-0']).toBeUndefined();
     });
 
@@ -405,7 +484,7 @@ describe('draftStore', () => {
       expect(evicted).not.toContain('#111111');
     });
 
-    it('persists recent colors per workspace, survives clearStudioDraft, handles corrupt/quota storage, and clamps palette index to COLOR_PALETTES.length', () => {
+    it('persists recent colors per workspace, survives prefs reset, handles corrupt/quota storage, and clamps palette index to COLOR_PALETTES.length', () => {
       const keyA = 'REALM::p1';
       const keyB = 'REALM::p2';
 
@@ -414,18 +493,18 @@ describe('draftStore', () => {
       expect(loadRecentColors(keyA)).toEqual(['#aa0000', '#00bb00']);
       expect(loadRecentColors(keyB)).toEqual([]);
 
-      // Loaded even when no studio draft exists or after clearStudioDraft
-      expect(loadStudioDraft(keyA).recentColors).toEqual(['#aa0000', '#00bb00']);
-      expect(loadStudioDraft(keyA).selectedPaletteIdx).toBe(RECENT_PALETTE_IDX);
+      // Loaded even when no studio editor prefs exist
+      expect(loadStudioEditorPrefs(keyA).recentColors).toEqual(['#aa0000', '#00bb00']);
+      expect(loadStudioEditorPrefs(keyA).selectedPaletteIdx).toBe(RECENT_PALETTE_IDX);
 
-      saveStudioDraft(keyA, {
-        ...createDefaultStudioDraft(),
+      saveStudioEditorPrefs(keyA, {
+        ...createDefaultStudioEditorPrefs(),
         selectedPaletteIdx: COLOR_PALETTES.length + 5,
         recentColors: ['#123456', '#abcdef'],
       });
-      expect(loadStudioDraft(keyA).selectedPaletteIdx).toBe(COLOR_PALETTES.length);
-      clearStudioDraft(keyA);
-      expect(loadStudioDraft(keyA).recentColors).toEqual(['#123456', '#abcdef']);
+      expect(loadStudioEditorPrefs(keyA).selectedPaletteIdx).toBe(COLOR_PALETTES.length);
+      localStorage.removeItem(`craftforge_studio_prefs_v1:${keyA}`);
+      expect(loadStudioEditorPrefs(keyA).recentColors).toEqual(['#123456', '#abcdef']);
 
       // Corrupted recent colors JSON falls back cleanly
       localStorage.setItem(`craftforge_recent_colors_v1:${keyB}`, '{bad');

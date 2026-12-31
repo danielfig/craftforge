@@ -1,4 +1,14 @@
-import { CraftItem, ItemVote, ItemVoteSnapshot, PlayerId, PlayerProfile, RealmState } from '../types';
+import {
+  CraftItem,
+  CraftItemInput,
+  ItemCategory,
+  ItemRarity,
+  ItemVote,
+  ItemVoteSnapshot,
+  PlayerId,
+  PlayerProfile,
+  RealmState,
+} from '../types';
 
 const STORAGE_REALM_KEY = 'craftforge_realm_v1';
 const STORAGE_PLAYER_KEY = 'craftforge_active_player_v1';
@@ -263,6 +273,136 @@ export function isItemVisibleToPlayer(
   return Boolean(playerId && item.creatorId === playerId);
 }
 
+export const DEFAULT_ITEM_CATEGORY: ItemCategory = 'weapon';
+export const DEFAULT_ITEM_RARITY: ItemRarity = 'rare';
+
+const ITEM_NAME_MAX = 40;
+const ITEM_DESCRIPTION_MAX = 220;
+const ITEM_PIXEL_COUNT = 256;
+const ITEM_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+const VALID_ITEM_CATEGORIES = new Set<ItemCategory>([
+  'weapon',
+  'tool',
+  'armor',
+  'potion',
+  'food',
+  'block',
+  'magic',
+  'mob',
+]);
+
+const VALID_ITEM_RARITIES = new Set<ItemRarity>([
+  'common',
+  'uncommon',
+  'rare',
+  'epic',
+  'legendary',
+]);
+
+function normalizeItemPixels(raw: unknown): string[] {
+  const out: string[] = new Array(ITEM_PIXEL_COUNT).fill('');
+  if (!Array.isArray(raw)) return out;
+  const limit = Math.min(raw.length, ITEM_PIXEL_COUNT);
+  for (let i = 0; i < limit; i++) {
+    const val = raw[i];
+    if (typeof val === 'string' && (val === '' || ITEM_HEX_COLOR_RE.test(val))) {
+      out[i] = val;
+    }
+  }
+  return out;
+}
+
+function normalizeItemCategory(raw: unknown): ItemCategory {
+  return typeof raw === 'string' && VALID_ITEM_CATEGORIES.has(raw as ItemCategory)
+    ? (raw as ItemCategory)
+    : DEFAULT_ITEM_CATEGORY;
+}
+
+function normalizeItemRarity(raw: unknown): ItemRarity {
+  return typeof raw === 'string' && VALID_ITEM_RARITIES.has(raw as ItemRarity)
+    ? (raw as ItemRarity)
+    : DEFAULT_ITEM_RARITY;
+}
+
+export interface PublishValidationResult {
+  valid: boolean;
+  error?: string;
+  shortHint?: string;
+  missingArt: boolean;
+  missingName: boolean;
+}
+
+export function hasDraftableItemContent(
+  input: Pick<CraftItemInput, 'pixels' | 'name' | 'description' | 'enchanted'>
+): boolean {
+  return (
+    (Array.isArray(input.pixels) && input.pixels.some((p) => typeof p === 'string' && p !== '')) ||
+    (typeof input.name === 'string' && input.name.trim().length > 0) ||
+    (typeof input.description === 'string' && input.description.trim().length > 0) ||
+    Boolean(input.enchanted)
+  );
+}
+
+export function getItemDisplayName(item: Pick<CraftItem, 'name'>): string {
+  const trimmed = typeof item.name === 'string' ? item.name.trim() : '';
+  return trimmed || 'Untitled Item';
+}
+
+export function validateItemForPublish(
+  item: Pick<CraftItem, 'pixels' | 'name'>
+): PublishValidationResult {
+  const hasArt =
+    Array.isArray(item.pixels) && item.pixels.some((p) => typeof p === 'string' && p !== '');
+  const hasName = typeof item.name === 'string' && item.name.trim().length > 0;
+  const missingArt = !hasArt;
+  const missingName = !hasName;
+
+  if (missingArt && missingName) {
+    return {
+      valid: false,
+      error: 'Draw pixel art and give your item a name before publishing.',
+      shortHint: 'Draw art & add a name to publish',
+      missingArt: true,
+      missingName: true,
+    };
+  }
+  if (missingArt) {
+    return {
+      valid: false,
+      error: 'Draw something on the 16×16 canvas (or pick a template) first!',
+      shortHint: 'Draw art to publish',
+      missingArt: true,
+      missingName: false,
+    };
+  }
+  if (missingName) {
+    return {
+      valid: false,
+      error: 'Give your item a cool name (or tap the 🎲 dice button)!',
+      shortHint: 'Add a name to publish',
+      missingArt: false,
+      missingName: true,
+    };
+  }
+  return {
+    valid: true,
+    missingArt: false,
+    missingName: false,
+  };
+}
+
+export function buildDefaultItemDescription(
+  category: ItemCategory,
+  rarity: ItemRarity,
+  creatorName: string
+): string {
+  const safeCategory = normalizeItemCategory(category);
+  const safeRarity = normalizeItemRarity(rarity);
+  const cleanCreator = creatorName.trim() || 'a crafter';
+  return `A custom ${safeRarity} ${safeCategory} crafted by ${cleanCreator}!`;
+}
+
 export function canEditItem(
   item: CraftItem,
   playerId: PlayerId | null
@@ -275,6 +415,254 @@ export function canPublishItem(
   playerId: PlayerId | null
 ): boolean {
   return !isDemoItem(item) && !isItemPublished(item) && Boolean(playerId && item.creatorId === playerId);
+}
+
+export function canDeleteItem(
+  item: CraftItem,
+  playerId: PlayerId | null
+): boolean {
+  return !isDemoItem(item) && !isItemPublished(item) && Boolean(playerId && item.creatorId === playerId);
+}
+
+export function upsertUnpublishedItemInRealm(
+  realm: RealmState,
+  playerId: PlayerId,
+  itemId: string | null,
+  input: CraftItemInput,
+  now = Date.now()
+): { realm: RealmState; itemId: string; created: boolean } | null {
+  const cleanPlayerId = typeof playerId === 'string' ? playerId.trim() : '';
+  if (!cleanPlayerId) return null;
+
+  // Do NOT trim name or description during auto-save so mid-typing spaces are preserved
+  const safeName = typeof input.name === 'string' ? input.name.slice(0, ITEM_NAME_MAX) : '';
+  const safeDescription =
+    typeof input.description === 'string' ? input.description.slice(0, ITEM_DESCRIPTION_MAX) : '';
+  const safeCategory = normalizeItemCategory(input.category);
+  const safeRarity = normalizeItemRarity(input.rarity);
+  const safeEnchanted = Boolean(input.enchanted);
+  const safePixels = normalizeItemPixels(input.pixels);
+
+  if (itemId !== null) {
+    const cleanItemId = typeof itemId === 'string' ? itemId.trim() : '';
+    if (!cleanItemId) return null;
+    if (realm.deletedItemIds?.includes(cleanItemId)) return null;
+
+    const target = realm.items.find((item) => item.id === cleanItemId);
+    if (!target || !canEditItem(target, cleanPlayerId)) return null;
+
+    const updatedItem: CraftItem = {
+      ...target,
+      name: safeName,
+      description: safeDescription,
+      category: safeCategory,
+      rarity: safeRarity,
+      enchanted: safeEnchanted,
+      pixels: safePixels,
+      published: false,
+      updatedAt: now,
+    };
+    delete updatedItem.publishedAt;
+
+    const nextRealm: RealmState = {
+      ...realm,
+      items: realm.items.map((item) => (item.id === cleanItemId ? updatedItem : item)),
+    };
+    return { realm: nextRealm, itemId: cleanItemId, created: false };
+  }
+
+  if (
+    !hasDraftableItemContent({
+      pixels: safePixels,
+      name: safeName,
+      description: safeDescription,
+      enchanted: safeEnchanted,
+    })
+  ) {
+    return null;
+  }
+
+  const newId = generateItemId();
+  const newItem: CraftItem = {
+    id: newId,
+    realmCode: realm.realmCode,
+    name: safeName,
+    description: safeDescription,
+    category: safeCategory,
+    rarity: safeRarity,
+    enchanted: safeEnchanted,
+    pixels: safePixels,
+    creatorId: cleanPlayerId,
+    recipientId: 'all',
+    createdAt: now,
+    updatedAt: now,
+    published: false,
+    hidden: false,
+    grade: null,
+    votes: {},
+  };
+
+  const nextRealm: RealmState = {
+    ...realm,
+    items: [newItem, ...realm.items],
+  };
+  return { realm: nextRealm, itemId: newId, created: true };
+}
+
+export function publishItemInRealm(
+  realm: RealmState,
+  playerId: PlayerId,
+  creatorName: string,
+  itemId: string | null,
+  inputOverride?: CraftItemInput,
+  now = Date.now()
+): { ok: true; realm: RealmState; item: CraftItem } | { ok: false; error: string } {
+  const cleanPlayerId = typeof playerId === 'string' ? playerId.trim() : '';
+  if (!cleanPlayerId) {
+    return { ok: false, error: 'Sign in as a crafter before publishing.' };
+  }
+
+  if (itemId !== null) {
+    const cleanItemId = typeof itemId === 'string' ? itemId.trim() : '';
+    if (!cleanItemId) {
+      return { ok: false, error: 'Item not found.' };
+    }
+    if (realm.deletedItemIds?.includes(cleanItemId)) {
+      return { ok: false, error: 'This item was deleted and cannot be published.' };
+    }
+
+    const target = realm.items.find((item) => item.id === cleanItemId);
+    if (!target) {
+      return { ok: false, error: 'Item not found.' };
+    }
+    if (isItemPublished(target)) {
+      return { ok: false, error: 'This item is already published.' };
+    }
+    if (!canPublishItem(target, cleanPlayerId)) {
+      return { ok: false, error: 'You cannot publish this item.' };
+    }
+
+    const rawName = inputOverride ? inputOverride.name : target.name;
+    const rawDesc = inputOverride ? inputOverride.description : target.description;
+    const rawCategory = inputOverride ? inputOverride.category : target.category;
+    const rawRarity = inputOverride ? inputOverride.rarity : target.rarity;
+    const rawEnchanted = inputOverride ? inputOverride.enchanted : target.enchanted;
+    const rawPixels = inputOverride ? inputOverride.pixels : target.pixels;
+
+    const safePixels = normalizeItemPixels(rawPixels);
+    const trimmedName = (typeof rawName === 'string' ? rawName.slice(0, ITEM_NAME_MAX) : '').trim();
+    const trimmedDesc = (
+      typeof rawDesc === 'string' ? rawDesc.slice(0, ITEM_DESCRIPTION_MAX) : ''
+    ).trim();
+    const safeCategory = normalizeItemCategory(rawCategory);
+    const safeRarity = normalizeItemRarity(rawRarity);
+    const safeEnchanted = Boolean(rawEnchanted);
+
+    const validation = validateItemForPublish({ pixels: safePixels, name: trimmedName });
+    if (!validation.valid) {
+      return {
+        ok: false,
+        error: validation.error || 'Draw pixel art and give your item a name before publishing.',
+      };
+    }
+
+    const finalDescription =
+      trimmedDesc || buildDefaultItemDescription(safeCategory, safeRarity, creatorName);
+
+    const publishedItem: CraftItem = {
+      ...target,
+      name: trimmedName,
+      description: finalDescription,
+      category: safeCategory,
+      rarity: safeRarity,
+      enchanted: safeEnchanted,
+      pixels: safePixels,
+      published: true,
+      publishedAt: now,
+      updatedAt: now,
+    };
+
+    const nextRealm: RealmState = {
+      ...realm,
+      items: realm.items.map((item) => (item.id === cleanItemId ? publishedItem : item)),
+    };
+    return { ok: true, realm: nextRealm, item: publishedItem };
+  }
+
+  if (!inputOverride) {
+    return { ok: false, error: 'Draw pixel art and give your item a name before publishing.' };
+  }
+
+  const safePixels = normalizeItemPixels(inputOverride.pixels);
+  const trimmedName = (
+    typeof inputOverride.name === 'string' ? inputOverride.name.slice(0, ITEM_NAME_MAX) : ''
+  ).trim();
+  const trimmedDesc = (
+    typeof inputOverride.description === 'string'
+      ? inputOverride.description.slice(0, ITEM_DESCRIPTION_MAX)
+      : ''
+  ).trim();
+  const safeCategory = normalizeItemCategory(inputOverride.category);
+  const safeRarity = normalizeItemRarity(inputOverride.rarity);
+  const safeEnchanted = Boolean(inputOverride.enchanted);
+
+  const validation = validateItemForPublish({ pixels: safePixels, name: trimmedName });
+  if (!validation.valid) {
+    return {
+      ok: false,
+      error: validation.error || 'Draw pixel art and give your item a name before publishing.',
+    };
+  }
+
+  const finalDescription =
+    trimmedDesc || buildDefaultItemDescription(safeCategory, safeRarity, creatorName);
+
+  const publishedItem: CraftItem = {
+    id: generateItemId(),
+    realmCode: realm.realmCode,
+    name: trimmedName,
+    description: finalDescription,
+    category: safeCategory,
+    rarity: safeRarity,
+    enchanted: safeEnchanted,
+    pixels: safePixels,
+    creatorId: cleanPlayerId,
+    recipientId: 'all',
+    createdAt: now,
+    updatedAt: now,
+    published: true,
+    publishedAt: now,
+    hidden: false,
+    grade: null,
+    votes: {},
+  };
+
+  const nextRealm: RealmState = {
+    ...realm,
+    items: [publishedItem, ...realm.items],
+  };
+  return { ok: true, realm: nextRealm, item: publishedItem };
+}
+
+export function deleteUnpublishedItemInRealm(
+  realm: RealmState,
+  playerId: PlayerId,
+  itemId: string
+): { realm: RealmState; deletedItem: CraftItem } | null {
+  const cleanPlayerId = typeof playerId === 'string' ? playerId.trim() : '';
+  const cleanItemId = typeof itemId === 'string' ? itemId.trim() : '';
+  if (!cleanPlayerId || !cleanItemId) return null;
+
+  const target = realm.items.find((item) => item.id === cleanItemId);
+  if (!target || !canDeleteItem(target, cleanPlayerId)) return null;
+
+  const nextRealm = applyRealmTombstones({
+    ...realm,
+    items: realm.items.filter((item) => item.id !== cleanItemId),
+    deletedItemIds: [...(realm.deletedItemIds || []), cleanItemId],
+  });
+
+  return { realm: nextRealm, deletedItem: target };
 }
 
 export function canVoteOnItem(

@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { CraftItem, ItemVote, PlayerProfile, RealmState } from '../../types';
 import {
   DEFAULT_FIREBASE_PROJECT_ID,
+  DEFAULT_ITEM_CATEGORY,
+  DEFAULT_ITEM_RARITY,
   DEFAULT_PLAYERS,
   MAX_VOTE_CHANGES,
   PLAYER_ACCENT_COLORS,
@@ -11,6 +13,8 @@ import {
   REALM_PASSWORD_MIN,
   STARTER_DEMO_IDS,
   applyRealmTombstones,
+  buildDefaultItemDescription,
+  canDeleteItem,
   canEditItem,
   canPlayerChangeVote,
   canPublishItem,
@@ -18,13 +22,16 @@ import {
   canVoteOnItem,
   createStarterDemoItems,
   createStarterRealm,
+  deleteUnpublishedItemInRealm,
   findPlayerByName,
   formatAverageScore,
   generateItemId,
   getCandidateRealmHashes,
   getItemAverageGrade,
+  getItemDisplayName,
   getItemVotes,
   getRealmDocId,
+  hasDraftableItemContent,
   hashPin,
   hashRealmSecret,
   isDemoItem,
@@ -38,6 +45,7 @@ import {
   mergeRealmStates,
   normalizeStarterDemoItems,
   parseFirebaseSnippet,
+  publishItemInRealm,
   pullRealmFromCloud,
   pullRealmFromCloudWithFallback,
   pushRealmToCloud,
@@ -46,6 +54,8 @@ import {
   saveActivePlayer,
   saveCloudConfig,
   saveRealmState,
+  upsertUnpublishedItemInRealm,
+  validateItemForPublish,
   validateRealmName,
   validateRealmPassword,
 } from '../itemStore';
@@ -1043,6 +1053,229 @@ describe('itemStore', () => {
       await expect(pushRealmToCloud(cloudConfig, state)).rejects.toThrow(
         'Firestore write failed (403): Permission denied'
       );
+    });
+  });
+
+  describe('unified auto-save, publish validation, and unpublished deletion', () => {
+    function makeBlankInput(
+      overrides: Partial<{
+        name: string;
+        description: string;
+        category: CraftItem['category'];
+        rarity: CraftItem['rarity'];
+        enchanted: boolean;
+        pixels: string[];
+      }> = {}
+    ) {
+      return {
+        name: '',
+        description: '',
+        category: DEFAULT_ITEM_CATEGORY,
+        rarity: DEFAULT_ITEM_RARITY,
+        enchanted: false,
+        pixels: Array(256).fill(''),
+        ...overrides,
+      };
+    }
+
+    it('hasDraftableItemContent gates initial draft creation strictly on content (ignoring blank canvas, whitespace, and category/rarity)', () => {
+      expect(hasDraftableItemContent(makeBlankInput())).toBe(false);
+      expect(hasDraftableItemContent(makeBlankInput({ name: '   ', description: '\t\n' }))).toBe(
+        false
+      );
+      expect(
+        hasDraftableItemContent(makeBlankInput({ category: 'armor', rarity: 'legendary' }))
+      ).toBe(false);
+
+      const painted = Array(256).fill('');
+      painted[4] = '#ff0000';
+      expect(hasDraftableItemContent(makeBlankInput({ pixels: painted }))).toBe(true);
+      expect(hasDraftableItemContent(makeBlankInput({ name: 'Blade' }))).toBe(true);
+      expect(hasDraftableItemContent(makeBlankInput({ description: 'Sharp' }))).toBe(true);
+      expect(hasDraftableItemContent(makeBlankInput({ enchanted: true }))).toBe(true);
+    });
+
+    it('getItemDisplayName, buildDefaultItemDescription, and validateItemForPublish handle incomplete and complete items', () => {
+      expect(getItemDisplayName({ name: '' })).toBe('Untitled Item');
+      expect(getItemDisplayName({ name: '   ' })).toBe('Untitled Item');
+      expect(getItemDisplayName({ name: '  Frost Axe  ' })).toBe('Frost Axe');
+      expect(buildDefaultItemDescription('weapon', 'epic', 'Alex')).toBe(
+        'A custom epic weapon crafted by Alex!'
+      );
+
+      const blankPixels = Array(256).fill('');
+      const painted = [...blankPixels];
+      painted[0] = '#00ff00';
+
+      const missingBoth = validateItemForPublish({ name: '', pixels: blankPixels });
+      expect(missingBoth.valid).toBe(false);
+      expect(missingBoth.missingArt).toBe(true);
+      expect(missingBoth.missingName).toBe(true);
+      expect(missingBoth.shortHint).toBe('Draw art & add a name to publish');
+
+      const missingName = validateItemForPublish({ name: '   ', pixels: painted });
+      expect(missingName.valid).toBe(false);
+      expect(missingName.missingArt).toBe(false);
+      expect(missingName.missingName).toBe(true);
+      expect(missingName.shortHint).toBe('Add a name to publish');
+
+      const missingArt = validateItemForPublish({ name: 'Ghost Blade', pixels: blankPixels });
+      expect(missingArt.valid).toBe(false);
+      expect(missingArt.missingArt).toBe(true);
+      expect(missingArt.missingName).toBe(false);
+      expect(missingArt.shortHint).toBe('Draw art to publish');
+
+      const valid = validateItemForPublish({ name: 'Ruby Sword', pixels: painted });
+      expect(valid).toEqual({ valid: true, missingArt: false, missingName: false });
+    });
+
+    it('upsertUnpublishedItemInRealm auto-creates on first edit, preserves trailing whitespace, caps lengths, and enforces editability', () => {
+      const realm = createStarterRealm('AUTO', 'pass123');
+      expect(upsertUnpublishedItemInRealm(realm, 'p1', null, makeBlankInput())).toBeNull();
+
+      const created = upsertUnpublishedItemInRealm(
+        realm,
+        'p1',
+        null,
+        makeBlankInput({
+          name: 'Flame ',
+          description: 'Burns ',
+          category: 'armor',
+          rarity: 'legendary',
+        }),
+        1000
+      );
+      expect(created).not.toBeNull();
+      expect(created!.created).toBe(true);
+
+      const item = created!.realm.items.find((i) => i.id === created!.itemId)!;
+      expect(isItemPublished(item)).toBe(false);
+      expect(item.name).toBe('Flame ');
+      expect(item.description).toBe('Burns ');
+      expect(item.category).toBe('armor');
+      expect(item.rarity).toBe('legendary');
+      expect(canDeleteItem(item, 'p1')).toBe(true);
+      expect(canDeleteItem(item, 'p2')).toBe(false);
+      expect(isItemVisibleToPlayer(item, 'p1')).toBe(true);
+      expect(isItemVisibleToPlayer(item, 'p2')).toBe(false);
+
+      // Update in place caps lengths and refuses other players
+      expect(
+        upsertUnpublishedItemInRealm(created!.realm, 'p2', created!.itemId, makeBlankInput({ name: 'Steal' }))
+      ).toBeNull();
+
+      const updated = upsertUnpublishedItemInRealm(
+        created!.realm,
+        'p1',
+        created!.itemId,
+        makeBlankInput({ name: 'A'.repeat(60), description: 'B'.repeat(260) }),
+        2000
+      );
+      expect(updated).not.toBeNull();
+      expect(updated!.created).toBe(false);
+      const updatedItem = updated!.realm.items.find((i) => i.id === created!.itemId)!;
+      expect(updatedItem.name).toHaveLength(40);
+      expect(updatedItem.description).toHaveLength(220);
+      expect(updatedItem.updatedAt).toBe(2000);
+    });
+
+    it('publishItemInRealm enforces validation, trims text, locks edits/deletes, and supports direct publish', () => {
+      const realm = createStarterRealm('PUB', 'pass123');
+      const painted = Array(256).fill('');
+      painted[1] = '#4de8e8';
+
+      const created = upsertUnpublishedItemInRealm(
+        realm,
+        'p1',
+        null,
+        makeBlankInput({ name: '  Frost Spear  ' }),
+        1000
+      )!;
+
+      // Fails when pixels are blank
+      const fail = publishItemInRealm(created.realm, 'p1', 'Alex', created.itemId);
+      expect(fail.ok).toBe(false);
+
+      // Publishes with override pixels, trims name, fills default description, locks edit & delete
+      const published = publishItemInRealm(
+        created.realm,
+        'p1',
+        'Alex',
+        created.itemId,
+        makeBlankInput({ name: '  Frost Spear  ', pixels: painted }),
+        3000
+      );
+      expect(published.ok).toBe(true);
+      if (published.ok) {
+        expect(isItemPublished(published.item)).toBe(true);
+        expect(published.item.name).toBe('Frost Spear');
+        expect(published.item.description).toBe('A custom rare weapon crafted by Alex!');
+        expect(canEditItem(published.item, 'p1')).toBe(false);
+        expect(canDeleteItem(published.item, 'p1')).toBe(false);
+        expect(
+          upsertUnpublishedItemInRealm(
+            published.realm,
+            'p1',
+            published.item.id,
+            makeBlankInput({ name: 'Edit After Publish', pixels: painted })
+          )
+        ).toBeNull();
+
+        // Direct publish when itemId === null creates exactly one published item
+        const beforeCount = published.realm.items.length;
+        const direct = publishItemInRealm(
+          published.realm,
+          'p1',
+          'Alex',
+          null,
+          makeBlankInput({ name: 'Instant Bow', pixels: painted }),
+          4000
+        );
+        expect(direct.ok).toBe(true);
+        if (direct.ok) {
+          expect(direct.realm.items).toHaveLength(beforeCount + 1);
+          expect(isItemPublished(direct.item)).toBe(true);
+        }
+      }
+    });
+
+    it('deleteUnpublishedItemInRealm deletes private drafts, records tombstones, blocks autosave resurrection, and blocks remote merge resurrection', () => {
+      const realm = createStarterRealm('DEL', 'pass123');
+      const painted = Array(256).fill('');
+      painted[0] = '#ff5555';
+
+      const created = upsertUnpublishedItemInRealm(
+        realm,
+        'p1',
+        null,
+        makeBlankInput({ name: 'Disposable Axe', pixels: painted }),
+        1000
+      )!;
+
+      // Another player cannot delete it
+      expect(deleteUnpublishedItemInRealm(created.realm, 'p2', created.itemId)).toBeNull();
+
+      // Creator deletes it -> removed & tombstoned
+      const deleted = deleteUnpublishedItemInRealm(created.realm, 'p1', created.itemId);
+      expect(deleted).not.toBeNull();
+      expect(deleted!.deletedItem.id).toBe(created.itemId);
+      expect(deleted!.realm.items.some((i) => i.id === created.itemId)).toBe(false);
+      expect(deleted!.realm.deletedItemIds).toContain(created.itemId);
+
+      // Refuses late autosave update on tombstoned item
+      expect(
+        upsertUnpublishedItemInRealm(
+          deleted!.realm,
+          'p1',
+          created.itemId,
+          makeBlankInput({ name: 'Zombie', pixels: painted })
+        )
+      ).toBeNull();
+
+      // Merging stale remote state that still has the deleted item cannot resurrect it
+      const merged = mergeRealmStates(deleted!.realm, created.realm);
+      expect(merged.items.some((i) => i.id === created.itemId)).toBe(false);
+      expect(merged.deletedItemIds).toContain(created.itemId);
     });
   });
 });

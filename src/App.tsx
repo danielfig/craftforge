@@ -16,11 +16,12 @@ import {
   WorkspaceScreenState,
 } from './types';
 import {
+  clearStudioItemHistory,
+  consumeLegacyStudioDraft,
   createDefaultWorkspaceScreenState,
   getWorkspaceDraftKey,
-  hasStudioDraftContent,
-  loadStudioDraft,
   loadWorkspaceScreenState,
+  saveStudioItemHistory,
   saveWorkspaceScreenState,
 } from './store/draftStore';
 import {
@@ -29,26 +30,29 @@ import {
   PLAYER_ACCENT_COLORS,
   SyncStatus,
   canEditItem,
-  canPublishItem,
   canVoteOnItem,
   createStarterRealm,
+  deleteUnpublishedItemInRealm,
   findPlayerByName,
-  generateItemId,
   getCandidateRealmHashes,
+  getItemDisplayName,
   getItemVotes,
   hashPin,
   hashRealmSecret,
   isDemoItem,
+  isItemPublished,
   isItemVisibleToPlayer,
   loadActivePlayer,
   loadCloudConfig,
   loadRealmState,
   mergeRealmStates,
+  publishItemInRealm,
   pullRealmFromCloud,
   pullRealmFromCloudWithFallback,
   pushRealmToCloud,
   saveActivePlayer,
   saveRealmState,
+  upsertUnpublishedItemInRealm,
   validateRealmName,
   validateRealmPassword,
 } from './store/itemStore';
@@ -70,6 +74,12 @@ import {
 import { AVATARS } from './assets/textures';
 import { isMuted, playSound, setMuted } from './utils/sounds';
 
+const AUTO_SAVE_CLOUD_PUSH_DEBOUNCE_MS = 1500;
+
+function getRealmIdentityKey(r: Pick<RealmState, 'realmCode' | 'realmCodeHash'>): string {
+  return `${r.realmCode}::${r.realmCodeHash || ''}`;
+}
+
 export default function App() {
   const [realm, setRealm] = useState<RealmState>(() => loadRealmState());
   const [activePlayerId, setActivePlayerId] = useState<PlayerId | null>(() => loadActivePlayer());
@@ -85,13 +95,11 @@ export default function App() {
   const [screenStateRecord, setScreenStateRecord] = useState<{
     key: string | null;
     state: WorkspaceScreenState;
-    hasStudioDraft: boolean;
   }>(() => ({
     key: workspaceKey,
     state: workspaceKey
       ? loadWorkspaceScreenState(workspaceKey)
       : createDefaultWorkspaceScreenState(),
-    hasStudioDraft: workspaceKey ? hasStudioDraftContent(loadStudioDraft(workspaceKey)) : false,
   }));
 
   if (screenStateRecord.key !== workspaceKey) {
@@ -100,12 +108,14 @@ export default function App() {
       state: workspaceKey
         ? loadWorkspaceScreenState(workspaceKey)
         : createDefaultWorkspaceScreenState(),
-      hasStudioDraft: workspaceKey ? hasStudioDraftContent(loadStudioDraft(workspaceKey)) : false,
     });
   }
 
+  const screenStateRef = useRef(screenStateRecord);
+  screenStateRef.current = screenStateRecord;
+
   const activeTab: ActiveTab = screenStateRecord.state.activeTab;
-  const hasStudioDraft: boolean = screenStateRecord.hasStudioDraft;
+  const activeStudioItemId: string | null = screenStateRecord.state.activeStudioItemId;
 
   const [muted, setMutedState] = useState<boolean>(() => isMuted());
   const [cloudConfig] = useState<CloudSyncConfig>(() => loadCloudConfig());
@@ -131,11 +141,15 @@ export default function App() {
   );
   const [toastMessage, setToastMessage] = useState<string>('');
 
-  // Keep latest realm in a ref for async cloud sync merges
+  // Keep latest realm & player in refs for async cloud sync merges and unmount flushes
   const realmRef = useRef(realm);
   realmRef.current = realm;
+  const activePlayerIdRef = useRef<PlayerId | null>(activePlayerId);
+  activePlayerIdRef.current = activePlayerId;
   const syncInFlightRef = useRef(false);
   const toastTimerRef = useRef<number | null>(null);
+  const cloudPushTimerRef = useRef<number | null>(null);
+  const pendingCloudPushRealmKeyRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -146,6 +160,70 @@ export default function App() {
       setToastMessage('');
       toastTimerRef.current = null;
     }, 4500);
+  }, []);
+
+  const cancelPendingCloudPush = useCallback(() => {
+    if (cloudPushTimerRef.current !== null) {
+      window.clearTimeout(cloudPushTimerRef.current);
+      cloudPushTimerRef.current = null;
+    }
+    pendingCloudPushRealmKeyRef.current = null;
+  }, []);
+
+  const flushPendingCloudPush = useCallback(() => {
+    if (cloudPushTimerRef.current === null) return;
+    window.clearTimeout(cloudPushTimerRef.current);
+    cloudPushTimerRef.current = null;
+    const expectedKey = pendingCloudPushRealmKeyRef.current;
+    pendingCloudPushRealmKeyRef.current = null;
+    const latest = realmRef.current;
+    if (expectedKey && expectedKey !== getRealmIdentityKey(latest)) return;
+    if (
+      cloudConfig.enabled &&
+      cloudConfig.projectId &&
+      (latest.realmCodeHash || latest.realmPassword)
+    ) {
+      void pushRealmToCloud(cloudConfig, latest).catch(() => {
+        // next poll will reconcile
+      });
+    }
+  }, [cloudConfig]);
+
+  const scheduleDebouncedCloudPush = useCallback(
+    (targetRealm: RealmState) => {
+      if (!cloudConfig.enabled || !cloudConfig.projectId) return;
+      if (!targetRealm.realmCodeHash && !targetRealm.realmPassword) return;
+      const targetKey = getRealmIdentityKey(targetRealm);
+      if (cloudPushTimerRef.current !== null) {
+        window.clearTimeout(cloudPushTimerRef.current);
+      }
+      pendingCloudPushRealmKeyRef.current = targetKey;
+      cloudPushTimerRef.current = window.setTimeout(() => {
+        cloudPushTimerRef.current = null;
+        const expectedKey = pendingCloudPushRealmKeyRef.current;
+        pendingCloudPushRealmKeyRef.current = null;
+        const latest = realmRef.current;
+        if (expectedKey && expectedKey !== getRealmIdentityKey(latest)) return;
+        void pushRealmToCloud(cloudConfig, latest).catch(() => {
+          // next poll will reconcile
+        });
+      }, AUTO_SAVE_CLOUD_PUSH_DEBOUNCE_MS);
+    },
+    [cloudConfig]
+  );
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    return () => {
+      if (cloudPushTimerRef.current !== null) {
+        window.clearTimeout(cloudPushTimerRef.current);
+        cloudPushTimerRef.current = null;
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
   }, []);
 
   // Listen for #join=... invite links pasted/opened while app is running
@@ -177,99 +255,143 @@ export default function App() {
     }
   }, [activePlayerId, realm.deletedPlayerIds]);
 
-  // Persist per-(realm, player) screen state (active tab, filters, selections, vote drafts)
+  // Persist per-(realm, player) screen state (active tab, studio item, filters, selections, vote drafts)
   useEffect(() => {
     if (screenStateRecord.key) {
       saveWorkspaceScreenState(screenStateRecord.key, screenStateRecord.state);
     }
   }, [screenStateRecord.key, screenStateRecord.state]);
 
-  const setActiveTab = useCallback((tab: ActiveTab) => {
-    setScreenStateRecord((curr) =>
-      curr.state.activeTab === tab
-        ? curr
-        : {
-            ...curr,
-            state: { ...curr.state, activeTab: tab, updatedAt: Date.now() },
-          }
-    );
-  }, []);
+  const updateWorkspaceScreenStateSync = useCallback(
+    (updater: (prev: WorkspaceScreenState) => WorkspaceScreenState) => {
+      const current = screenStateRef.current;
+      const nextState = updater(current.state);
+      if (nextState === current.state) return;
+      const nextRecord = { key: current.key, state: nextState };
+      screenStateRef.current = nextRecord;
+      if (current.key) {
+        saveWorkspaceScreenState(current.key, nextState);
+      }
+      setScreenStateRecord(nextRecord);
+    },
+    []
+  );
 
-  const handleDraftStatusChange = useCallback((hasDraft: boolean) => {
-    setScreenStateRecord((curr) =>
-      curr.hasStudioDraft === hasDraft ? curr : { ...curr, hasStudioDraft: hasDraft }
-    );
-  }, []);
+  // StrictMode-safe legacy studio draft migration (one-time per workspaceKey)
+  useEffect(() => {
+    if (!workspaceKey || !activePlayerId) return;
+    const migrated = consumeLegacyStudioDraft(workspaceKey);
+    if (!migrated) return;
 
-  const handleInboxFilterChange = useCallback((filter: InboxQueueFilter) => {
-    setScreenStateRecord((curr) =>
-      curr.state.inboxFilter === filter
-        ? curr
-        : {
-            ...curr,
-            state: { ...curr.state, inboxFilter: filter, updatedAt: Date.now() },
-          }
+    const latestRealm = realmRef.current;
+    const ts = migrated.updatedAt || Date.now();
+    const res = upsertUnpublishedItemInRealm(
+      latestRealm,
+      activePlayerId,
+      null,
+      migrated.input,
+      ts
     );
-  }, []);
+    if (!res) return;
 
-  const handleInboxSelectedItemChange = useCallback((itemId: string | null) => {
-    setScreenStateRecord((curr) =>
-      curr.state.inboxSelectedItemId === itemId
-        ? curr
-        : {
-            ...curr,
-            state: { ...curr.state, inboxSelectedItemId: itemId, updatedAt: Date.now() },
-          }
-    );
-  }, []);
+    realmRef.current = res.realm;
+    saveRealmState(res.realm);
+    setRealm(res.realm);
 
-  const handleChestFilterChange = useCallback((filter: ChestFilterMode) => {
-    setScreenStateRecord((curr) =>
-      curr.state.chestFilter === filter
-        ? curr
-        : {
-            ...curr,
-            state: { ...curr.state, chestFilter: filter, updatedAt: Date.now() },
-          }
-    );
-  }, []);
+    if (migrated.undoStack.length > 0 || migrated.redoStack.length > 0) {
+      saveStudioItemHistory(workspaceKey, res.itemId, {
+        undoStack: migrated.undoStack,
+        redoStack: migrated.redoStack,
+        updatedAt: ts,
+      });
+    }
 
-  const handleChestSortChange = useCallback((sort: ChestSortMode) => {
-    setScreenStateRecord((curr) =>
-      curr.state.chestSort === sort
-        ? curr
-        : {
-            ...curr,
-            state: { ...curr.state, chestSort: sort, updatedAt: Date.now() },
-          }
-    );
-  }, []);
+    // Do not clobber an already-valid activeStudioItemId
+    const currentActiveId = screenStateRef.current.state.activeStudioItemId;
+    const hasValidActive =
+      Boolean(currentActiveId) &&
+      res.realm.items.some((i) => i.id === currentActiveId && canEditItem(i, activePlayerId));
 
-  const handleVoteDraftChange = useCallback((itemId: string, draft: VoteDraft | null) => {
-    setScreenStateRecord((curr) => {
-      const existing = curr.state.voteDrafts[itemId];
-      if (!draft) {
-        if (!existing) return curr;
-        const nextDrafts = { ...curr.state.voteDrafts };
-        delete nextDrafts[itemId];
+    if (!hasValidActive && screenStateRef.current.key === workspaceKey) {
+      updateWorkspaceScreenStateSync((prev) => ({
+        ...prev,
+        activeStudioItemId: res.itemId,
+        updatedAt: Date.now(),
+      }));
+    }
+
+    scheduleDebouncedCloudPush(res.realm);
+  }, [workspaceKey, activePlayerId, updateWorkspaceScreenStateSync, scheduleDebouncedCloudPush]);
+
+  const setActiveTab = useCallback(
+    (tab: ActiveTab) => {
+      updateWorkspaceScreenStateSync((curr) =>
+        curr.activeTab === tab ? curr : { ...curr, activeTab: tab, updatedAt: Date.now() }
+      );
+    },
+    [updateWorkspaceScreenStateSync]
+  );
+
+  const handleInboxFilterChange = useCallback(
+    (filter: InboxQueueFilter) => {
+      updateWorkspaceScreenStateSync((curr) =>
+        curr.inboxFilter === filter ? curr : { ...curr, inboxFilter: filter, updatedAt: Date.now() }
+      );
+    },
+    [updateWorkspaceScreenStateSync]
+  );
+
+  const handleInboxSelectedItemChange = useCallback(
+    (itemId: string | null) => {
+      updateWorkspaceScreenStateSync((curr) =>
+        curr.inboxSelectedItemId === itemId
+          ? curr
+          : { ...curr, inboxSelectedItemId: itemId, updatedAt: Date.now() }
+      );
+    },
+    [updateWorkspaceScreenStateSync]
+  );
+
+  const handleChestFilterChange = useCallback(
+    (filter: ChestFilterMode) => {
+      updateWorkspaceScreenStateSync((curr) =>
+        curr.chestFilter === filter ? curr : { ...curr, chestFilter: filter, updatedAt: Date.now() }
+      );
+    },
+    [updateWorkspaceScreenStateSync]
+  );
+
+  const handleChestSortChange = useCallback(
+    (sort: ChestSortMode) => {
+      updateWorkspaceScreenStateSync((curr) =>
+        curr.chestSort === sort ? curr : { ...curr, chestSort: sort, updatedAt: Date.now() }
+      );
+    },
+    [updateWorkspaceScreenStateSync]
+  );
+
+  const handleVoteDraftChange = useCallback(
+    (itemId: string, draft: VoteDraft | null) => {
+      updateWorkspaceScreenStateSync((curr) => {
+        const existing = curr.voteDrafts[itemId];
+        if (!draft) {
+          if (!existing) return curr;
+          const nextDrafts = { ...curr.voteDrafts };
+          delete nextDrafts[itemId];
+          return { ...curr, voteDrafts: nextDrafts, updatedAt: Date.now() };
+        }
+        if (existing && existing.score === draft.score && existing.comment === draft.comment) {
+          return curr;
+        }
         return {
           ...curr,
-          state: { ...curr.state, voteDrafts: nextDrafts, updatedAt: Date.now() },
-        };
-      }
-      if (existing && existing.score === draft.score && existing.comment === draft.comment) {
-        return curr;
-      }
-      return {
-        ...curr,
-        state: {
-          ...curr.state,
-          voteDrafts: { ...curr.state.voteDrafts, [itemId]: draft },
+          voteDrafts: { ...curr.voteDrafts, [itemId]: draft },
           updatedAt: Date.now(),
-        },
-      };
-    });
-  }, []);
+        };
+      });
+    },
+    [updateWorkspaceScreenStateSync]
+  );
 
   const syncNow = useCallback(
     async (configOverride?: CloudSyncConfig, realmOverride?: RealmState) => {
@@ -350,26 +472,47 @@ export default function App() {
     [realm.players, activePlayerId]
   );
 
-  const [editingItemId, setEditingItemId] = useState<string | null>(null);
-
-  const editingItem = useMemo<CraftItem | null>(() => {
-    if (!editingItemId || !activePlayerId) return null;
+  const activeStudioItem = useMemo<CraftItem | null>(() => {
+    if (!activeStudioItemId || !activePlayerId) return null;
     return (
-      realm.items.find((i) => i.id === editingItemId && canEditItem(i, activePlayerId)) || null
+      realm.items.find((i) => i.id === activeStudioItemId && canEditItem(i, activePlayerId)) ||
+      null
     );
-  }, [realm.items, editingItemId, activePlayerId]);
+  }, [realm.items, activeStudioItemId, activePlayerId]);
 
-  // Clear edit state on logout, player switch, or realm switch
-  useEffect(() => {
-    setEditingItemId(null);
-  }, [workspaceKey]);
+  const myUnpublishedCount = useMemo(() => {
+    if (!activePlayerId) return 0;
+    return realm.items.filter(
+      (item) => !item.hidden && !isItemPublished(item) && item.creatorId === activePlayerId
+    ).length;
+  }, [realm.items, activePlayerId]);
 
-  // Clear edit state if the target item becomes published, missing, or no longer editable
+  // Clear activeStudioItemId gracefully if the open item was published or deleted remotely via cloud sync
   useEffect(() => {
-    if (editingItemId && !editingItem) {
-      setEditingItemId(null);
+    if (!activeStudioItemId || !activePlayerId || activeStudioItem) return;
+    const found = realm.items.find((i) => i.id === activeStudioItemId);
+    const wasPublishedRemotely = Boolean(found && isItemPublished(found));
+    if (screenStateRef.current.key) {
+      clearStudioItemHistory(screenStateRef.current.key, activeStudioItemId);
     }
-  }, [editingItemId, editingItem]);
+    updateWorkspaceScreenStateSync((prev) =>
+      prev.activeStudioItemId === activeStudioItemId
+        ? { ...prev, activeStudioItemId: null, updatedAt: Date.now() }
+        : prev
+    );
+    if (wasPublishedRemotely && found) {
+      showToast(
+        `📢 "${getItemDisplayName(found)}" was published on another device — editing is now locked.`
+      );
+    }
+  }, [
+    activeStudioItemId,
+    activePlayerId,
+    activeStudioItem,
+    realm.items,
+    updateWorkspaceScreenStateSync,
+    showToast,
+  ]);
 
   const unratedCount = useMemo(() => {
     if (!activePlayerId) return 0;
@@ -538,9 +681,14 @@ export default function App() {
       loggedInId = newId;
     }
 
+    if (!isSameLocalRealm) {
+      cancelPendingCloudPush();
+    }
+    realmRef.current = nextRealm;
+    saveRealmState(nextRealm);
     setRealm(nextRealm);
+    activePlayerIdRef.current = loggedInId;
     setActivePlayerId(loggedInId);
-    setEditingItemId(null);
 
     if (cloudConfig.enabled && cloudConfig.projectId) {
       try {
@@ -559,123 +707,243 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleSendItem = (
-    draft: CraftItemInput,
-    options?: { publish?: boolean }
-  ) => {
-    if (!activePlayerId) return;
-    const latest = realmRef.current;
-    const now = Date.now();
-    const shouldPublish = options?.publish === true;
-    const newItem: CraftItem = {
-      ...draft,
-      id: generateItemId(),
-      realmCode: latest.realmCode,
-      creatorId: activePlayerId,
-      recipientId: 'all',
-      createdAt: now,
-      updatedAt: now,
-      published: shouldPublish,
-      ...(shouldPublish ? { publishedAt: now } : {}),
-      grade: null,
-      votes: {},
-    };
-    const nextRealm: RealmState = {
-      ...latest,
-      items: [newItem, ...latest.items],
-    };
-    realmRef.current = nextRealm;
-    setRealm(nextRealm);
-    if (cloudConfig.enabled && cloudConfig.projectId) {
-      void pushRealmToCloud(cloudConfig, nextRealm).catch(() => {
-        // next poll will reconcile
-      });
-    }
-  };
+  const handleAutoSaveItem = useCallback(
+    (
+      itemId: string | null,
+      draft: CraftItemInput,
+      meta: { creatorId: PlayerId; expectedWorkspaceKey: string }
+    ): string | null => {
+      const latest = realmRef.current;
+      const currentKeyForCreator = getWorkspaceDraftKey(
+        latest.realmCode,
+        latest.realmCodeHash,
+        meta.creatorId
+      );
+      if (currentKeyForCreator !== meta.expectedWorkspaceKey) {
+        return null;
+      }
 
-  const handleUpdateItem = (
-    itemId: string,
-    draft: CraftItemInput,
-    options?: { publish?: boolean }
-  ) => {
-    if (!activePlayerId) return;
-    const latest = realmRef.current;
-    const target = latest.items.find((item) => item.id === itemId);
-    if (!target || !canEditItem(target, activePlayerId)) {
-      setEditingItemId((curr) => (curr === itemId ? null : curr));
-      return;
-    }
-    const now = Date.now();
-    const shouldPublish = options?.publish === true;
-    const nextRealm: RealmState = {
-      ...latest,
-      items: latest.items.map((item) =>
-        item.id === itemId && canEditItem(item, activePlayerId)
-          ? {
-              ...item,
-              name: draft.name,
-              description: draft.description,
-              category: draft.category,
-              rarity: draft.rarity,
-              enchanted: draft.enchanted,
-              pixels: draft.pixels,
-              updatedAt: now,
-              ...(shouldPublish ? { published: true, publishedAt: now } : {}),
-            }
-          : item
-      ),
-    };
-    realmRef.current = nextRealm;
-    setRealm(nextRealm);
-    setEditingItemId(null);
-    if (cloudConfig.enabled && cloudConfig.projectId) {
-      void pushRealmToCloud(cloudConfig, nextRealm).catch(() => {
-        // next poll will reconcile
-      });
-    }
-  };
+      const now = Date.now();
+      const result = upsertUnpublishedItemInRealm(latest, meta.creatorId, itemId, draft, now);
+      if (!result) return null;
 
-  const handlePublishItem = (itemId: string) => {
-    if (!activePlayerId) return;
-    const latest = realmRef.current;
-    const target = latest.items.find((item) => item.id === itemId);
-    if (!target || !canPublishItem(target, activePlayerId)) return;
-    const now = Date.now();
-    const nextRealm: RealmState = {
-      ...latest,
-      items: latest.items.map((item) =>
-        item.id === itemId && canPublishItem(item, activePlayerId)
-          ? {
-              ...item,
-              published: true,
-              publishedAt: now,
-              updatedAt: now,
-            }
-          : item
-      ),
-    };
-    realmRef.current = nextRealm;
-    setRealm(nextRealm);
-    setEditingItemId((curr) => (curr === itemId ? null : curr));
-    showToast(`📢 Published "${target.name}"! Everyone in ${latest.realmCode} can now see and vote on it.`);
-    if (cloudConfig.enabled && cloudConfig.projectId) {
-      void pushRealmToCloud(cloudConfig, nextRealm).catch(() => {
-        // next poll will reconcile
-      });
-    }
-  };
+      realmRef.current = result.realm;
+      saveRealmState(result.realm);
+      setRealm(result.realm);
 
-  const handleEditItem = (itemId: string) => {
-    if (!activePlayerId) return;
-    const target = realmRef.current.items.find((item) => item.id === itemId);
-    if (!target || !canEditItem(target, activePlayerId)) return;
-    setEditingItemId(itemId);
-    setActiveTab('studio');
-  };
+      if (result.created) {
+        if (screenStateRef.current.key === meta.expectedWorkspaceKey) {
+          updateWorkspaceScreenStateSync((prev) => ({
+            ...prev,
+            activeStudioItemId: result.itemId,
+            updatedAt: now,
+          }));
+        } else {
+          // Same-realm logout unmount flush fallback when screenStateRef.current.key is already null
+          const stored = loadWorkspaceScreenState(meta.expectedWorkspaceKey);
+          saveWorkspaceScreenState(meta.expectedWorkspaceKey, {
+            ...stored,
+            activeStudioItemId: result.itemId,
+            updatedAt: now,
+          });
+        }
+      }
 
-  const handleCancelEdit = () => {
-    setEditingItemId(null);
-  };
+      if (!activePlayerIdRef.current) {
+        if (
+          cloudConfig.enabled &&
+          cloudConfig.projectId &&
+          (result.realm.realmCodeHash || result.realm.realmPassword)
+        ) {
+          void pushRealmToCloud(cloudConfig, result.realm).catch(() => {
+            // next poll will reconcile
+          });
+        }
+      } else {
+        scheduleDebouncedCloudPush(result.realm);
+      }
+
+      return result.itemId;
+    },
+    [cloudConfig, scheduleDebouncedCloudPush, updateWorkspaceScreenStateSync]
+  );
+
+  const handlePublishFromStudio = useCallback(
+    (itemId: string | null, draft: CraftItemInput): { ok: boolean; error?: string } => {
+      if (!activePlayerId || !currentPlayer) {
+        return { ok: false, error: 'You must be logged in to publish an item.' };
+      }
+      const latest = realmRef.current;
+      const now = Date.now();
+      const res = publishItemInRealm(
+        latest,
+        activePlayerId,
+        currentPlayer.name,
+        itemId,
+        draft,
+        now
+      );
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+
+      cancelPendingCloudPush();
+      realmRef.current = res.realm;
+      saveRealmState(res.realm);
+      setRealm(res.realm);
+
+      const wsKey = screenStateRef.current.key;
+      if (wsKey) {
+        if (itemId) clearStudioItemHistory(wsKey, itemId);
+        clearStudioItemHistory(wsKey, res.item.id);
+      }
+
+      updateWorkspaceScreenStateSync((prev) =>
+        prev.activeStudioItemId !== null
+          ? { ...prev, activeStudioItemId: null, updatedAt: now }
+          : prev
+      );
+
+      if (cloudConfig.enabled && cloudConfig.projectId) {
+        void pushRealmToCloud(cloudConfig, res.realm).catch(() => {
+          // next poll will reconcile
+        });
+      }
+
+      return { ok: true };
+    },
+    [
+      activePlayerId,
+      currentPlayer,
+      cancelPendingCloudPush,
+      updateWorkspaceScreenStateSync,
+      cloudConfig,
+    ]
+  );
+
+  const handlePublishItem = useCallback(
+    (itemId: string) => {
+      if (!activePlayerId || !currentPlayer) return;
+      const latest = realmRef.current;
+      const now = Date.now();
+      const res = publishItemInRealm(
+        latest,
+        activePlayerId,
+        currentPlayer.name,
+        itemId,
+        undefined,
+        now
+      );
+      if (!res.ok) {
+        showToast(`⚠️ ${res.error}`);
+        return;
+      }
+
+      cancelPendingCloudPush();
+      realmRef.current = res.realm;
+      saveRealmState(res.realm);
+      setRealm(res.realm);
+
+      const wsKey = screenStateRef.current.key;
+      if (wsKey) {
+        clearStudioItemHistory(wsKey, itemId);
+      }
+
+      updateWorkspaceScreenStateSync((prev) =>
+        prev.activeStudioItemId === itemId
+          ? { ...prev, activeStudioItemId: null, updatedAt: now }
+          : prev
+      );
+
+      showToast(
+        `📢 Published "${getItemDisplayName(res.item)}"! Everyone in ${latest.realmCode} can now see and vote on it.`
+      );
+
+      if (cloudConfig.enabled && cloudConfig.projectId) {
+        void pushRealmToCloud(cloudConfig, res.realm).catch(() => {
+          // next poll will reconcile
+        });
+      }
+    },
+    [
+      activePlayerId,
+      currentPlayer,
+      cancelPendingCloudPush,
+      updateWorkspaceScreenStateSync,
+      showToast,
+      cloudConfig,
+    ]
+  );
+
+  const handleDeleteItem = useCallback(
+    (itemId: string) => {
+      if (!activePlayerId) return;
+      const latest = realmRef.current;
+      const res = deleteUnpublishedItemInRealm(latest, activePlayerId, itemId);
+      if (!res) return;
+
+      const now = Date.now();
+      cancelPendingCloudPush();
+      realmRef.current = res.realm;
+      saveRealmState(res.realm);
+      setRealm(res.realm);
+
+      const wsKey = screenStateRef.current.key;
+      if (wsKey) {
+        clearStudioItemHistory(wsKey, itemId);
+      }
+
+      updateWorkspaceScreenStateSync((prev) => ({
+        ...prev,
+        activeStudioItemId: prev.activeStudioItemId === itemId ? null : prev.activeStudioItemId,
+        inboxSelectedItemId:
+          prev.inboxSelectedItemId === itemId ? null : prev.inboxSelectedItemId,
+        updatedAt: now,
+      }));
+
+      showToast(`🗑️ Deleted "${getItemDisplayName(res.deletedItem)}".`);
+
+      if (cloudConfig.enabled && cloudConfig.projectId) {
+        void pushRealmToCloud(cloudConfig, res.realm).catch(() => {
+          // next poll will reconcile
+        });
+      }
+    },
+    [activePlayerId, cancelPendingCloudPush, updateWorkspaceScreenStateSync, showToast, cloudConfig]
+  );
+
+  const handleEditItem = useCallback(
+    (itemId: string) => {
+      if (!activePlayerId) return;
+      const target = realmRef.current.items.find((item) => item.id === itemId);
+      if (!target || !canEditItem(target, activePlayerId)) return;
+      updateWorkspaceScreenStateSync((prev) => ({
+        ...prev,
+        activeStudioItemId: itemId,
+        activeTab: 'studio',
+        updatedAt: Date.now(),
+      }));
+    },
+    [activePlayerId, updateWorkspaceScreenStateSync]
+  );
+
+  const handleStartNewItem = useCallback(() => {
+    updateWorkspaceScreenStateSync((prev) =>
+      prev.activeStudioItemId === null
+        ? prev
+        : { ...prev, activeStudioItemId: null, updatedAt: Date.now() }
+    );
+  }, [updateWorkspaceScreenStateSync]);
+
+  const handleOpenUnpublishedList = useCallback(() => {
+    playSound('chest');
+    updateWorkspaceScreenStateSync((prev) => ({
+      ...prev,
+      activeTab: 'chest',
+      chestFilter: 'unpublished',
+      updatedAt: Date.now(),
+    }));
+  }, [updateWorkspaceScreenStateSync]);
 
   const handleGradeItem = (itemId: string, grade: number, comment: string) => {
     if (!activePlayerId) return;
@@ -757,11 +1025,21 @@ export default function App() {
     if (!activePlayerId) return;
     const latest = realmRef.current;
     const target = latest.items.find((item) => item.id === itemId);
-    if (!target || isDemoItem(target) || target.creatorId !== activePlayerId) return;
+    if (
+      !target ||
+      isDemoItem(target) ||
+      !isItemPublished(target) ||
+      target.creatorId !== activePlayerId
+    ) {
+      return;
+    }
     const nextRealm: RealmState = {
       ...latest,
       items: latest.items.map((item) =>
-        item.id === itemId && !isDemoItem(item) && item.creatorId === activePlayerId
+        item.id === itemId &&
+        !isDemoItem(item) &&
+        isItemPublished(item) &&
+        item.creatorId === activePlayerId
           ? {
               ...item,
               hidden: !item.hidden,
@@ -790,7 +1068,8 @@ export default function App() {
 
   const handleBackToTitle = () => {
     playSound('click');
-    setEditingItemId(null);
+    flushPendingCloudPush();
+    activePlayerIdRef.current = null;
     setActivePlayerId(null);
   };
 
@@ -859,8 +1138,10 @@ export default function App() {
       }
     }
 
+    cancelPendingCloudPush();
+    realmRef.current = nextRealm;
+    saveRealmState(nextRealm);
     setRealm(nextRealm);
-    setEditingItemId(null);
     showToast(`🏰 Created Realm "${cleanName}"!`);
     return { ok: true };
   };
@@ -896,8 +1177,15 @@ export default function App() {
         }
       : createStarterRealm(cleanName, cleanPassword);
 
+    if (isSame) {
+      flushPendingCloudPush();
+    } else {
+      cancelPendingCloudPush();
+    }
+    realmRef.current = nextRealm;
+    saveRealmState(nextRealm);
     setRealm(nextRealm);
-    setEditingItemId(null);
+    activePlayerIdRef.current = null;
     setActivePlayerId(null);
 
     if (cloudConfig.enabled && cloudConfig.projectId) {
@@ -1225,17 +1513,10 @@ export default function App() {
           box-shadow: 0 0 10px rgba(255, 215, 0, 0.85);
           animation: cf-pulse 1.5s infinite ease-in-out;
         }
-        .cf-draft-badge {
-          background: #1d5c2e;
-          color: #b8ffb8;
-          border: 2px solid #55ff55;
-          padding: 2px 6px;
-          font-size: 0.68rem;
-        }
-        .cf-editing-badge {
-          background: #6b4800;
-          color: #ffe88a;
-          border: 2px solid #ffaa00;
+        .cf-unpublished-nav-badge {
+          background: #5b1d82;
+          color: #ffe28a;
+          border: 2px solid #d982ff;
           padding: 2px 6px;
           font-size: 0.68rem;
         }
@@ -1304,20 +1585,6 @@ export default function App() {
           display: grid;
           grid-template-columns: 1fr 1fr;
           gap: 10px;
-        }
-        .cf-sync-status-bar {
-          padding: 8px 10px;
-          background: #222;
-          color: #e8e8e8;
-          border: 2px solid #000;
-          font-size: 0.9rem;
-        }
-        .cf-sync-status-bar {
-          padding: 8px 10px;
-          background: #222;
-          color: #e8e8e8;
-          border: 2px solid #000;
-          font-size: 0.9rem;
         }
         .cf-sync-status-bar {
           padding: 8px 10px;
@@ -1439,25 +1706,14 @@ export default function App() {
           }}
         >
           ⚒ Item Studio
-          {editingItem ? (
+          {activeStudioItem && activeTab !== 'studio' && (
             <span
-              className="mc-badge cf-editing-badge"
-              title={`Editing unpublished item: ${editingItem.name}`}
-              aria-label={`Editing ${editingItem.name}`}
+              className="mc-badge cf-unpublished-nav-badge"
+              title={`Auto-saved unpublished item: ${getItemDisplayName(activeStudioItem)}`}
+              aria-label={`Auto-saved unpublished item: ${getItemDisplayName(activeStudioItem)}`}
             >
-              EDITING
+              UNPUBLISHED
             </span>
-          ) : (
-            hasStudioDraft &&
-            activeTab !== 'studio' && (
-              <span
-                className="mc-badge cf-draft-badge"
-                title="Your work-in-progress item design is auto-saved"
-                aria-label="Unsaved draft preserved"
-              >
-                DRAFT
-              </span>
-            )
           )}
         </button>
 
@@ -1497,11 +1753,13 @@ export default function App() {
             workspaceKey={workspaceKey || 'guest'}
             currentPlayer={currentPlayer}
             otherPlayers={otherPlayers}
-            onSendItem={handleSendItem}
-            editingItem={editingItem}
-            onUpdateItem={handleUpdateItem}
-            onCancelEdit={handleCancelEdit}
-            onDraftStatusChange={handleDraftStatusChange}
+            activeItem={activeStudioItem}
+            unpublishedCount={myUnpublishedCount}
+            onAutoSaveItem={handleAutoSaveItem}
+            onPublishItem={handlePublishFromStudio}
+            onDeleteItem={handleDeleteItem}
+            onStartNewItem={handleStartNewItem}
+            onOpenUnpublishedList={handleOpenUnpublishedList}
           />
         )}
 
@@ -1514,6 +1772,7 @@ export default function App() {
             onGradeItem={handleGradeItem}
             onEditItem={handleEditItem}
             onPublishItem={handlePublishItem}
+            onDeleteItem={handleDeleteItem}
             initialFilter={screenStateRecord.state.inboxFilter}
             initialSelectedItemId={screenStateRecord.state.inboxSelectedItemId}
             voteDrafts={screenStateRecord.state.voteDrafts}
@@ -1533,6 +1792,7 @@ export default function App() {
             onVoteItem={handleGradeItem}
             onEditItem={handleEditItem}
             onPublishItem={handlePublishItem}
+            onDeleteItem={handleDeleteItem}
             initialFilter={screenStateRecord.state.chestFilter}
             initialSort={screenStateRecord.state.chestSort}
             voteDrafts={screenStateRecord.state.voteDrafts}

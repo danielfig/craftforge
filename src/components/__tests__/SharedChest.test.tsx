@@ -46,6 +46,7 @@ function renderSharedChest(overrides: Partial<SharedChestProps> = {}) {
     currentPlayerId: 'p1',
     onEditItem: vi.fn(),
     onPublishItem: vi.fn(),
+    onDeleteItem: vi.fn(),
     onToggleHideItem: vi.fn(),
     onVoteItem: vi.fn(),
     onFilterChange: vi.fn(),
@@ -232,11 +233,20 @@ describe('SharedChest', () => {
   it('shows own unpublished drafts with Edit and Publish confirmation controls and hides other players drafts', async () => {
     const onEditItem = vi.fn();
     const onPublishItem = vi.fn();
+    const onDeleteItem = vi.fn();
     const aliceDraft = makeItem({
       id: 'alice-draft',
       name: 'Secret Draft Sword',
       creatorId: 'p1',
       published: false,
+    });
+    const aliceIncomplete = makeItem({
+      id: 'alice-incomplete',
+      name: '   ',
+      pixels: Array(256).fill(''),
+      creatorId: 'p1',
+      published: false,
+      createdAt: 500,
     });
     const bobDraft = makeItem({
       id: 'bob-draft',
@@ -246,37 +256,61 @@ describe('SharedChest', () => {
     });
 
     const { user } = renderSharedChest({
-      items: [aliceDraft, bobDraft],
+      items: [aliceDraft, aliceIncomplete, bobDraft],
       currentPlayerId: 'p1',
       onEditItem,
       onPublishItem,
+      onDeleteItem,
     });
 
-    // Bob's unpublished draft must never be visible to Alice
+    // Bob's unpublished item must never be visible to Alice
     expect(screen.queryByText('Bobs Secret Draft')).not.toBeInTheDocument();
     expect(screen.getByText('Secret Draft Sword')).toBeInTheDocument();
-    expect(screen.getByText('🔒 UNPUBLISHED')).toBeInTheDocument();
-    expect(screen.getByText('PRIVATE')).toBeInTheDocument();
+    expect(screen.getByText('Untitled Item')).toBeInTheDocument();
+    expect(screen.getAllByText('🔒 UNPUBLISHED')).toHaveLength(2);
+    expect(screen.getAllByText('PRIVATE')).toHaveLength(2);
+
+    const completeCard = screen
+      .getByText('Secret Draft Sword')
+      .closest('.cf-chest-card') as HTMLElement;
+    const incompleteCard = screen
+      .getByText('Untitled Item')
+      .closest('.cf-chest-card') as HTMLElement;
+
+    // Incomplete item disables Publish with specific hint, while Edit and Delete stay enabled
+    expect(within(incompleteCard).getByRole('button', { name: '🚀 Publish' })).toBeDisabled();
+    expect(within(incompleteCard).getByText('Draw art & add a name to publish')).toBeInTheDocument();
 
     // Edit button on card calls onEditItem without opening inspect modal
-    await user.click(screen.getByRole('button', { name: '✏️ Edit' }));
+    await user.click(within(completeCard).getByRole('button', { name: '✏️ Edit' }));
     expect(onEditItem).toHaveBeenCalledWith('alice-draft');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     // Publish button opens inline confirm box, Cancel dismisses, Confirm calls onPublishItem
-    await user.click(screen.getByRole('button', { name: '🚀 Publish' }));
-    expect(screen.getByText(/Publish now\?/i)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(within(completeCard).getByRole('button', { name: '🚀 Publish' }));
+    expect(within(completeCard).getByText(/Publish now\?/i)).toBeInTheDocument();
+    await user.click(within(completeCard).getByRole('button', { name: 'Cancel' }));
     expect(onPublishItem).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole('button', { name: '🚀 Publish' }));
-    await user.click(screen.getByRole('button', { name: '✓ Confirm Publish' }));
+    await user.click(within(completeCard).getByRole('button', { name: '🚀 Publish' }));
+    await user.click(within(completeCard).getByRole('button', { name: '✓ Publish' }));
     expect(onPublishItem).toHaveBeenCalledWith('alice-draft');
+
+    // Delete button opens inline confirm box, Keep dismisses, Delete calls onDeleteItem
+    await user.click(within(completeCard).getByRole('button', { name: '🗑️ Delete' }));
+    expect(within(completeCard).getByText(/Delete “Secret Draft Sword” forever/i)).toBeInTheDocument();
+    await user.click(within(completeCard).getByRole('button', { name: 'Keep' }));
+    expect(onDeleteItem).not.toHaveBeenCalled();
+
+    await user.click(within(completeCard).getByRole('button', { name: '🗑️ Delete' }));
+    await user.click(within(completeCard).getByRole('button', { name: '🗑️ Delete' }));
+    expect(onDeleteItem).toHaveBeenCalledWith('alice-draft');
   });
 
-  it('supports unpublished draft Edit and Publish confirmation inside the inspection modal', async () => {
+  it('supports unpublished item Edit, Publish, and Delete confirmation inside the inspection modal and omits Hide', async () => {
     const onEditItem = vi.fn();
     const onPublishItem = vi.fn();
+    const onDeleteItem = vi.fn();
     const aliceDraft = makeItem({
       id: 'draft-modal',
       name: 'Modal Draft Axe',
@@ -290,6 +324,7 @@ describe('SharedChest', () => {
       currentPlayerId: 'p1',
       onEditItem,
       onPublishItem,
+      onDeleteItem,
     });
 
     // Open modal with keyboard Enter on card
@@ -298,8 +333,10 @@ describe('SharedChest', () => {
     fireEvent.keyDown(card, { key: 'Enter' });
 
     const dialog = screen.getByRole('dialog', { name: 'Inspect Modal Draft Axe' });
-    expect(within(dialog).getByText('🔒 UNPUBLISHED DRAFT — PRIVATE')).toBeInTheDocument();
+    expect(within(dialog).getByText('🔒 UNPUBLISHED ITEM — PRIVATE')).toBeInTheDocument();
     expect(within(dialog).getByText('NOT OPEN FOR VOTING')).toBeInTheDocument();
+    // Unpublished items use Delete instead of Hide
+    expect(within(dialog).queryByRole('button', { name: /HIDE ITEM/i })).not.toBeInTheDocument();
 
     // Publish confirm flow inside modal
     await user.click(within(dialog).getByRole('button', { name: /Publish Item/i }));
@@ -311,9 +348,23 @@ describe('SharedChest', () => {
     await user.click(within(dialog).getByRole('button', { name: /Confirm Publish/i }));
     expect(onPublishItem).toHaveBeenCalledWith('draft-modal');
 
+    // Delete confirm flow inside modal
+    await user.click(within(dialog).getByRole('button', { name: /🗑️ Delete/i }));
+    expect(within(dialog).getByText(/DELETE UNPUBLISHED ITEM\?/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Keep Item' }));
+    expect(onDeleteItem).not.toHaveBeenCalled();
+
     // Edit Item inside modal calls onEditItem and closes modal
     await user.click(within(dialog).getByRole('button', { name: /Edit Item/i }));
     expect(onEditItem).toHaveBeenCalledWith('draft-modal');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Reopen and confirm Delete inside modal -> calls onDeleteItem and closes modal
+    await user.click(screen.getByText('Modal Draft Axe'));
+    const reopenDialog = screen.getByRole('dialog', { name: 'Inspect Modal Draft Axe' });
+    await user.click(within(reopenDialog).getByRole('button', { name: /🗑️ Delete/i }));
+    await user.click(within(reopenDialog).getByRole('button', { name: /Yes, Delete/i }));
+    expect(onDeleteItem).toHaveBeenCalledWith('draft-modal');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 

@@ -335,30 +335,41 @@ describe('InboxGrader', () => {
     expect(screen.queryByRole('button', { name: /SUBMIT VOTE/i })).not.toBeInTheDocument();
   });
 
-  it('shows Edit and Publish confirmation controls for own unpublished draft in My Items tab', async () => {
+  it('shows Edit, Publish, and Delete confirmation controls for own unpublished item and gates incomplete items in My Items tab', async () => {
     const onEditItem = vi.fn();
     const onPublishItem = vi.fn();
+    const onDeleteItem = vi.fn();
     const ownDraft = makeItem({
       id: 'own-draft',
       name: 'Draft Shield',
       creatorId: 'p1',
       published: false,
     });
+    const incompleteDraft = makeItem({
+      id: 'incomplete-draft',
+      name: '   ',
+      pixels: Array(256).fill(''),
+      creatorId: 'p1',
+      published: false,
+      createdAt: 500,
+    });
 
     const { user } = renderInboxGrader({
-      items: [ownDraft],
+      items: [ownDraft, incompleteDraft],
       currentPlayerId: 'p1',
       initialFilter: 'mine',
       onEditItem,
       onPublishItem,
+      onDeleteItem,
     });
 
-    expect(screen.getByText('🔒 UNPUBLISHED DRAFT')).toBeInTheDocument();
+    expect(screen.getByText('🔒 UNPUBLISHED ITEM — PRIVATE')).toBeInTheDocument();
     expect(screen.getByText('NOT OPEN FOR VOTING')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /Edit Item/i }));
     expect(onEditItem).toHaveBeenCalledWith('own-draft');
 
+    // Publish confirm flow
     await user.click(screen.getByRole('button', { name: /Publish Item/i }));
     expect(screen.getByText(/CONFIRM PUBLISH\?/i)).toBeInTheDocument();
 
@@ -368,6 +379,24 @@ describe('InboxGrader', () => {
     await user.click(screen.getByRole('button', { name: /Publish Item/i }));
     await user.click(screen.getByRole('button', { name: /Confirm Publish/i }));
     expect(onPublishItem).toHaveBeenCalledWith('own-draft');
+
+    // Delete confirm flow
+    await user.click(screen.getByRole('button', { name: /Delete/i }));
+    expect(screen.getByText(/CONFIRM DELETE\?/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Keep Item' }));
+    expect(onDeleteItem).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /Delete/i }));
+    await user.click(screen.getByRole('button', { name: /Yes, Delete/i }));
+    expect(onDeleteItem).toHaveBeenCalledWith('own-draft');
+
+    // Select incomplete unpublished item -> shows Untitled Item, disables Publish with hint, still allows Delete
+    await user.click(screen.getByRole('button', { name: /Untitled Item/i }));
+    expect(screen.getByRole('button', { name: /Publish Item/i })).toBeDisabled();
+    expect(
+      screen.getByText(/Draw pixel art and give your item a name before publishing/i)
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Delete/i })).toBeEnabled();
   });
 
   it('switches queue filter tabs and selects items across the queue', async () => {

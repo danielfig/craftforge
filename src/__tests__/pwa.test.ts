@@ -183,11 +183,11 @@ describe('PWA assets (manifest.json & sw.js)', () => {
   });
 
   describe('public/sw.js', () => {
-    it('has valid syntax, cache version craftforge-v9+, and all precached assets exist', () => {
+    it('has valid syntax, cache version craftforge-v10+, and all precached assets exist', () => {
       const { swSource, listeners } = loadServiceWorker();
       const cacheMatch = swSource.match(/CACHE_NAME\s*=\s*['"](craftforge-v(\d+))['"]/);
       expect(cacheMatch).not.toBeNull();
-      expect(Number(cacheMatch![2])).toBeGreaterThanOrEqual(9);
+      expect(Number(cacheMatch![2])).toBeGreaterThanOrEqual(10);
 
       expect(listeners.get('install')).toHaveLength(1);
       expect(listeners.get('activate')).toHaveLength(1);
@@ -199,7 +199,7 @@ describe('PWA assets (manifest.json & sw.js)', () => {
       }
     });
 
-    it('installs static assets into craftforge-v9 and calls skipWaiting()', async () => {
+    it('installs static assets into craftforge-v10 and calls skipWaiting()', async () => {
       const { listeners, cachesMock, cacheStore, selfMock } = loadServiceWorker();
       const waitPromises: Array<Promise<unknown>> = [];
       listeners.get('install')![0]({
@@ -207,17 +207,17 @@ describe('PWA assets (manifest.json & sw.js)', () => {
       });
       await Promise.all(waitPromises);
 
-      expect(cachesMock.open).toHaveBeenCalledWith('craftforge-v9');
-      expect(cacheStore.get('craftforge-v9')?.has('./manifest.json')).toBe(true);
-      expect(cacheStore.get('craftforge-v9')?.has('./index.html')).toBe(true);
+      expect(cachesMock.open).toHaveBeenCalledWith('craftforge-v10');
+      expect(cacheStore.get('craftforge-v10')?.has('./manifest.json')).toBe(true);
+      expect(cacheStore.get('craftforge-v10')?.has('./index.html')).toBe(true);
       expect(selfMock.skipWaiting).toHaveBeenCalledTimes(1);
     });
 
-    it('activates by deleting stale caches (e.g. craftforge-v8) while keeping craftforge-v9 and claiming clients', async () => {
+    it('activates by deleting stale caches (e.g. craftforge-v8, craftforge-v9) while keeping craftforge-v10 and claiming clients', async () => {
       const { listeners, cachesMock, cacheStore, selfMock } = loadServiceWorker();
-      cacheStore.set('craftforge-v7', new Map());
       cacheStore.set('craftforge-v8', new Map());
       cacheStore.set('craftforge-v9', new Map());
+      cacheStore.set('craftforge-v10', new Map());
 
       const waitPromises: Array<Promise<unknown>> = [];
       listeners.get('activate')![0]({
@@ -225,10 +225,10 @@ describe('PWA assets (manifest.json & sw.js)', () => {
       });
       await Promise.all(waitPromises);
 
-      expect(cachesMock.delete).toHaveBeenCalledWith('craftforge-v7');
       expect(cachesMock.delete).toHaveBeenCalledWith('craftforge-v8');
-      expect(cachesMock.delete).not.toHaveBeenCalledWith('craftforge-v9');
-      expect(cacheStore.has('craftforge-v9')).toBe(true);
+      expect(cachesMock.delete).toHaveBeenCalledWith('craftforge-v9');
+      expect(cachesMock.delete).not.toHaveBeenCalledWith('craftforge-v10');
+      expect(cacheStore.has('craftforge-v10')).toBe(true);
       expect(selfMock.clients.claim).toHaveBeenCalledTimes(1);
     });
 
@@ -265,7 +265,7 @@ describe('PWA assets (manifest.json & sw.js)', () => {
         mode: 'navigate',
       };
       const staleCached = makeResponse('<html>old</html>');
-      cacheStore.set('craftforge-v9', new Map([[navReq.url, staleCached]]));
+      cacheStore.set('craftforge-v10', new Map([[navReq.url, staleCached]]));
 
       // Online: returns fresh network response instead of stale cache, and updates cache
       const freshNetwork = makeResponse('<html>fresh</html>', 200, 'basic');
@@ -282,7 +282,7 @@ describe('PWA assets (manifest.json & sw.js)', () => {
       expect(onlineRes?.body).toBe('<html>fresh</html>');
       await Promise.resolve();
       await Promise.resolve();
-      expect(cacheStore.get('craftforge-v9')?.get(navReq.url)?.body).toBe('<html>fresh</html>');
+      expect(cacheStore.get('craftforge-v10')?.get(navReq.url)?.body).toBe('<html>fresh</html>');
 
       // Offline: network fails -> falls back to cached response
       fetchMock.mockRejectedValueOnce(new Error('offline'));
@@ -291,7 +291,7 @@ describe('PWA assets (manifest.json & sw.js)', () => {
         url: 'https://example.com/craftforge/index.html',
         mode: 'same-origin',
       };
-      cacheStore.get('craftforge-v9')!.set(htmlReq.url, makeResponse('<html>cached-offline</html>'));
+      cacheStore.get('craftforge-v10')!.set(htmlReq.url, makeResponse('<html>cached-offline</html>'));
 
       onFetch({
         request: htmlReq,
@@ -315,7 +315,7 @@ describe('PWA assets (manifest.json & sw.js)', () => {
       // Cache hit returns cached immediately while updating cache from 200 basic network response
       const cachedJs = makeResponse('console.log("v1")');
       const updatedJs = makeResponse('console.log("v2")', 200, 'basic');
-      cacheStore.set('craftforge-v9', new Map([[assetReq.url, cachedJs]]));
+      cacheStore.set('craftforge-v10', new Map([[assetReq.url, cachedJs]]));
       fetchMock.mockResolvedValueOnce(updatedJs);
 
       let responsePromise: Promise<MockResponse> | undefined;
@@ -328,7 +328,7 @@ describe('PWA assets (manifest.json & sw.js)', () => {
       const firstRes = await responsePromise;
       expect(firstRes?.body).toBe('console.log("v1")');
       await new Promise((r) => setTimeout(r, 0));
-      expect(cacheStore.get('craftforge-v9')?.get(assetReq.url)?.body).toBe('console.log("v2")');
+      expect(cacheStore.get('craftforge-v10')?.get(assetReq.url)?.body).toBe('console.log("v2")');
 
       // Cache miss with 404 response should NOT be cached
       const missReq = {
@@ -345,7 +345,7 @@ describe('PWA assets (manifest.json & sw.js)', () => {
       });
       const missRes = await responsePromise;
       expect(missRes?.status).toBe(404);
-      expect(cacheStore.get('craftforge-v9')?.has(missReq.url)).toBe(false);
+      expect(cacheStore.get('craftforge-v10')?.has(missReq.url)).toBe(false);
     });
   });
 });

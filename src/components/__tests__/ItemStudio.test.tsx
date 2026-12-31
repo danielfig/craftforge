@@ -1,13 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within, act, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { CraftItem, PlayerProfile, StudioDraft } from '../../types';
+import { CraftItem, CraftItemInput, PlayerProfile } from '../../types';
 import { WEAPON_TEMPLATES } from '../../assets/templates';
 import {
   createBlankPixels,
-  createDefaultStudioDraft,
-  loadStudioDraft,
-  saveStudioDraft,
+  loadStudioEditorPrefs,
+  loadStudioItemHistory,
+  saveStudioItemHistory,
 } from '../../store/draftStore';
 import { playSound } from '../../utils/sounds';
 import { ItemStudio } from '../ItemStudio';
@@ -46,9 +46,8 @@ const OTHER_PLAYERS: PlayerProfile[] = [
 ];
 
 const DIAMOND_SWORD = WEAPON_TEMPLATES.find((t) => t.id === 'diamond-sword')!;
-const DIAMOND_SPEAR = WEAPON_TEMPLATES.find((t) => t.id === 'diamond-spear')!;
 
-function makeEditingItem(overrides: Partial<CraftItem> = {}): CraftItem {
+function makeActiveItem(overrides: Partial<CraftItem> = {}): CraftItem {
   const px = createBlankPixels();
   px[0] = '#ff0000';
   px[1] = '#00ff00';
@@ -64,6 +63,7 @@ function makeEditingItem(overrides: Partial<CraftItem> = {}): CraftItem {
     creatorId: CURRENT_PLAYER.id,
     recipientId: 'all',
     createdAt: 1000,
+    updatedAt: 1500,
     grade: null,
     published: false,
     ...overrides,
@@ -100,6 +100,33 @@ function paintPixelAt(x = 0, y = 0) {
   fireEvent(grid, up);
 }
 
+function makeStudioProps(overrides: Partial<React.ComponentProps<typeof ItemStudio>> = {}) {
+  const onAutoSaveItem = vi.fn(
+    (
+      itemId: string | null,
+      _draft: CraftItemInput,
+      _meta: { creatorId: string; expectedWorkspaceKey: string }
+    ) => itemId ?? 'auto-created-1'
+  );
+  const onPublishItem = vi.fn((_itemId: string | null, _draft: CraftItemInput) => ({ ok: true }));
+  const onDeleteItem = vi.fn();
+  const onStartNewItem = vi.fn();
+  const onOpenUnpublishedList = vi.fn();
+  return {
+    workspaceKey: WORKSPACE_KEY,
+    currentPlayer: CURRENT_PLAYER,
+    otherPlayers: OTHER_PLAYERS,
+    activeItem: null as CraftItem | null,
+    unpublishedCount: 0,
+    onAutoSaveItem,
+    onPublishItem,
+    onDeleteItem,
+    onStartNewItem,
+    onOpenUnpublishedList,
+    ...overrides,
+  };
+}
+
 describe('ItemStudio', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -112,140 +139,118 @@ describe('ItemStudio', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders empty studio defaults and updates Live Minecraft Preview as name, description, category, rarity, and enchant change', async () => {
+  it('renders empty studio with single Publish It CTA, zero Save Draft buttons, and no phantom drafts on category/rarity clicks', async () => {
     const user = userEvent.setup();
-    const onDraftStatusChange = vi.fn();
+    const props = makeStudioProps({ unpublishedCount: 2 });
 
-    render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-        onDraftStatusChange={onDraftStatusChange}
-      />
-    );
+    render(<ItemStudio {...props} />);
 
     expect(screen.getByText(/PIXEL CRAFTING BENCH/i)).toBeInTheDocument();
     expect(screen.getByText('16×16 Sprite • Auto-save ON')).toBeInTheDocument();
-    expect(screen.getByText('Unnamed Creation')).toBeInTheDocument();
+    expect(screen.getByText('Untitled Item')).toBeInTheDocument();
     expect(screen.getByText('Draw on canvas!')).toBeInTheDocument();
-    expect(onDraftStatusChange).toHaveBeenCalledWith(false);
 
-    // Edit item name
+    // Only one primary Publish It button; no manual Save Draft / Save Changes / Delete Item on blank canvas
+    expect(screen.getByRole('button', { name: /Publish It/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Save Draft/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Save Changes/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete Item/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /New Item/i })).not.toBeInTheDocument();
+
+    // Unpublished shortcut button is shown when unpublishedCount > 0 on blank canvas
+    await user.click(screen.getByRole('button', { name: /Unpublished \(2\)/i }));
+    expect(props.onOpenUnpublishedList).toHaveBeenCalledTimes(1);
+
+    // Selecting category/rarity on a blank canvas updates preview without auto-creating a draft
+    await user.click(screen.getByRole('button', { name: /Tool/i }));
+    expect(screen.getByRole('button', { name: /Tool/i })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(screen.getByRole('button', { name: 'Legendary' }));
+    expect(screen.getByRole('button', { name: 'Legendary' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
+    await new Promise((r) => setTimeout(r, 320));
+    expect(props.onAutoSaveItem).not.toHaveBeenCalled();
+
+    // Typing a name updates Live Minecraft Preview and triggers auto-save carrying chosen category/rarity
     const nameInput = screen.getByLabelText(/ITEM NAME/i);
     await user.type(nameInput, 'Starfire Pickaxe');
     expect(screen.getByText('Starfire Pickaxe')).toBeInTheDocument();
-    expect(onDraftStatusChange).toHaveBeenLastCalledWith(true);
-
-    // Pick Category: Tool
-    const toolBtn = screen.getByRole('button', { name: /Tool/i });
-    await user.click(toolBtn);
-    expect(toolBtn).toHaveAttribute('aria-pressed', 'true');
-    expect(playSound).toHaveBeenCalledWith('click');
-
-    // Pick Rarity: Legendary
-    const legendaryBtn = screen.getByRole('button', { name: 'Legendary' });
-    await user.click(legendaryBtn);
-    expect(legendaryBtn).toHaveAttribute('aria-pressed', 'true');
 
     // Toggle Enchanted Glint ON -> plays 'xp', then OFF -> plays 'click'
     const enchantSwitch = screen.getByRole('switch');
     expect(enchantSwitch).toHaveAttribute('aria-checked', 'false');
     await user.click(enchantSwitch);
     expect(enchantSwitch).toHaveAttribute('aria-checked', 'true');
-    expect(enchantSwitch).toHaveTextContent('✦ ON');
     expect(screen.getByText('✦ Enchanted')).toBeInTheDocument();
     expect(playSound).toHaveBeenCalledWith('xp');
 
     await user.click(enchantSwitch);
     expect(enchantSwitch).toHaveAttribute('aria-checked', 'false');
-    expect(enchantSwitch).toHaveTextContent('OFF');
     expect(screen.queryByText('✦ Enchanted')).not.toBeInTheDocument();
 
-    // Edit description and verify character counter
+    // Description and character counter
     const descInput = screen.getByLabelText(/WHAT DOES IT DO/i);
     await user.type(descInput, 'Mines obsidian instantly!');
     expect(screen.getByText('25/220')).toBeInTheDocument();
-    expect(
-      screen.getByText('Mines obsidian instantly!', { selector: 'p' })
-    ).toBeInTheDocument();
 
-    // Random name generator (Idea button) generates a new name different from current
+    // Random Idea generator replaces name
     await user.click(screen.getByRole('button', { name: /Idea/i }));
     expect(nameInput).not.toHaveValue('Starfire Pickaxe');
     expect((nameInput as HTMLInputElement).value.length).toBeGreaterThan(0);
   });
 
-  it('validates missing pixels and missing name before Save Draft or Publish Item', async () => {
+  it('validates missing pixels and missing name before opening Publish It confirmation modal', async () => {
     const user = userEvent.setup();
-    const onSendItem = vi.fn();
+    const props = makeStudioProps();
 
-    render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={onSendItem}
-      />
+    render(<ItemStudio {...props} />);
+
+    // Submitting blank canvas blocks and shows validation error
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /Draw pixel art and give your item a name before publishing/i
     );
-
-    // Submitting blank canvas shows pixel error
-    await user.click(screen.getByRole('button', { name: /Save Draft/i }));
-    expect(screen.getByRole('alert')).toHaveTextContent(/Draw something on the 16×16 canvas/i);
-    expect(onSendItem).not.toHaveBeenCalled();
-
-    // Clicking Publish Item on blank canvas also blocks and does NOT open dialog
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(props.onPublishItem).not.toHaveBeenCalled();
 
-    // Paint a pixel -> clears pixel error, but submitting without a name shows name error
+    // Paint a pixel -> submitting without a name shows name error
     paintPixelAt(2, 2);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /Save Draft/i }));
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
     expect(screen.getByRole('alert')).toHaveTextContent(/Give your item a cool name/i);
-    expect(onSendItem).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     // Whitespace-only name is also rejected
     const nameInput = screen.getByLabelText(/ITEM NAME/i);
     await user.type(nameInput, '   ');
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
     expect(screen.getByRole('alert')).toHaveTextContent(/Give your item a cool name/i);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('creates an item from a template, auto-updates template names, and preserves user-typed custom names', async () => {
     const user = userEvent.setup();
+    const props = makeStudioProps();
 
-    render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-      />
-    );
+    render(<ItemStudio {...props} />);
 
     const nameInput = screen.getByLabelText(/ITEM NAME/i);
 
-    // Picking Diamond Sword auto-fills name & sets category to weapon
     await user.click(screen.getByRole('button', { name: 'Diamond Sword' }));
     expect(nameInput).toHaveValue('Diamond Sword');
 
-    // Picking Sakura Pink tint updates auto-generated name to Sakura Pink Sword
     await user.click(screen.getByRole('button', { name: /Tint Sakura Pink/i }));
     expect(nameInput).toHaveValue('Sakura Pink Sword');
 
-    // Picking Diamond Spear replaces auto-generated name with Sakura Pink Spear
     await user.click(screen.getByRole('button', { name: 'Diamond Spear' }));
     expect(nameInput).toHaveValue('Sakura Pink Spear');
 
-    // Clicking Blank Canvas clears an auto-generated template name
     await user.click(screen.getByRole('button', { name: /Blank Canvas/i }));
     expect(nameInput).toHaveValue('');
 
-    // Now type a custom user name -> selecting a template or Blank Canvas preserves it!
+    // Typing a custom name preserves it across template/blank selections
     await user.type(nameInput, 'My Legend Blade');
     await user.click(screen.getByRole('button', { name: 'Diamond Sword' }));
     expect(nameInput).toHaveValue('My Legend Blade');
@@ -254,72 +259,85 @@ describe('ItemStudio', () => {
     expect(nameInput).toHaveValue('My Legend Blade');
   });
 
-  it('saves a new unpublished draft with fallback description, plays craft sound, shows dismissible toast, and resets studio', async () => {
-    const user = userEvent.setup();
-    const onSendItem = vi.fn();
+  it('auto-creates a draft on first meaningful edit, preserves Stroke #1 Undo history, and flushes on visibilitychange/pagehide/unmount', () => {
+    vi.useFakeTimers();
+    const props = makeStudioProps();
+    const { rerender, unmount } = render(<ItemStudio {...props} />);
 
-    render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={onSendItem}
-      />
+    // First stroke triggers Saving... then calls onAutoSaveItem(null, ...) after 250ms and persists Stroke #1 undo history
+    paintPixelAt(3, 3);
+    expect(screen.getByText('⏳ Saving...')).toBeInTheDocument();
+    expect(props.onAutoSaveItem).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(260);
+    });
+
+    expect(props.onAutoSaveItem).toHaveBeenCalledTimes(1);
+    expect(props.onAutoSaveItem).toHaveBeenCalledWith(
+      null,
+      expect.objectContaining({
+        category: 'weapon',
+        rarity: 'rare',
+      }),
+      { creatorId: CURRENT_PLAYER.id, expectedWorkspaceKey: WORKSPACE_KEY }
+    );
+    // Parent reflects the newly auto-created unpublished item prop
+    const createdItem = makeActiveItem({ id: 'auto-created-1', name: '', description: '' });
+    rerender(<ItemStudio {...props} activeItem={createdItem} unpublishedCount={1} />);
+    expect(screen.getByText('✓ Auto-saved')).toBeInTheDocument();
+    expect(loadStudioItemHistory(WORKSPACE_KEY, 'auto-created-1').undoStack.length).toBeGreaterThanOrEqual(
+      1
     );
 
-    await user.click(screen.getByRole('button', { name: 'Diamond Spear' }));
+    // Subsequent edit updates the created item ID in place (preserving trailing spaces)
     const nameInput = screen.getByLabelText(/ITEM NAME/i);
-    await user.clear(nameInput);
-    await user.type(nameInput, '  Sky Piercer  ');
-    await user.click(screen.getByRole('button', { name: 'Epic' }));
-    await user.click(screen.getByRole('switch'));
-
-    await user.click(screen.getByRole('button', { name: /Save Draft/i }));
-
-    expect(onSendItem).toHaveBeenCalledTimes(1);
-    const [payload, options] = onSendItem.mock.calls[0];
-    expect(options).toEqual({ publish: false });
-    expect(payload).toEqual({
-      name: 'Sky Piercer',
-      description: 'A custom epic weapon crafted by Alex!',
-      category: 'weapon',
-      rarity: 'epic',
-      enchanted: true,
-      pixels: DIAMOND_SPEAR.pixels,
+    fireEvent.change(nameInput, { target: { value: 'Storm Wand ' } });
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'hidden',
     });
-    expect(playSound).toHaveBeenCalledWith('craft');
+    fireEvent(document, new Event('visibilitychange'));
+    expect(props.onAutoSaveItem).toHaveBeenLastCalledWith(
+      'auto-created-1',
+      expect.objectContaining({ name: 'Storm Wand ' }),
+      { creatorId: CURRENT_PLAYER.id, expectedWorkspaceKey: WORKSPACE_KEY }
+    );
 
-    // Toast appears and can be dismissed
-    expect(screen.getByText('🔒 SAVED AS UNPUBLISHED DRAFT!')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Dismiss notification' }));
-    expect(screen.queryByText('🔒 SAVED AS UNPUBLISHED DRAFT!')).not.toBeInTheDocument();
+    // Pending change flushes on pagehide
+    fireEvent.change(nameInput, { target: { value: 'Gale Wand' } });
+    fireEvent(window, new Event('pagehide'));
+    expect(props.onAutoSaveItem).toHaveBeenLastCalledWith(
+      'auto-created-1',
+      expect.objectContaining({ name: 'Gale Wand' }),
+      { creatorId: CURRENT_PLAYER.id, expectedWorkspaceKey: WORKSPACE_KEY }
+    );
 
-    // Studio immediately resets name/description/enchant/pixels for next item
-    expect(nameInput).toHaveValue('');
-    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
-    expect(screen.getByText('Draw on canvas!')).toBeInTheDocument();
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('');
+    // Pending change flushes on unmount
+    fireEvent.change(nameInput, { target: { value: 'Unmount Saved' } });
+    unmount();
+    expect(props.onAutoSaveItem).toHaveBeenLastCalledWith(
+      'auto-created-1',
+      expect.objectContaining({ name: 'Unmount Saved' }),
+      { creatorId: CURRENT_PLAYER.id, expectedWorkspaceKey: WORKSPACE_KEY }
+    );
+
+    // Tool prefs persisted locally
+    expect(loadStudioEditorPrefs(WORKSPACE_KEY).tool).toBe('pencil');
   });
 
-  it('handles full Publish Item confirmation modal (Keep Editing, Escape, Close, Backdrop, and Yes Publish Now)', async () => {
+  it('handles Publish It confirmation modal (Keep Editing, Escape, Close, Backdrop, and Yes Publish It!) and cancels pending debounce without duplicating', async () => {
     const user = userEvent.setup();
-    const onSendItem = vi.fn();
+    const props = makeStudioProps();
 
-    render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={onSendItem}
-      />
-    );
+    render(<ItemStudio {...props} />);
 
     await user.click(screen.getByRole('button', { name: 'Diamond Sword' }));
     const descInput = screen.getByLabelText(/WHAT DOES IT DO/i);
     await user.type(descInput, 'Slices through obsidian');
 
     // Open publish modal -> focuses Keep Editing button
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(within(dialog).getByText('📢 PUBLISH TO REALM?')).toBeInTheDocument();
@@ -329,32 +347,32 @@ describe('ItemStudio', () => {
     // Dismiss via Keep Editing
     await user.click(within(dialog).getByRole('button', { name: 'Keep Editing' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(onSendItem).not.toHaveBeenCalled();
+    expect(props.onPublishItem).not.toHaveBeenCalled();
 
-    // Open again and dismiss via Escape key
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
+    // Dismiss via Escape key
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    // Open again and dismiss via close (✕) button
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
+    // Dismiss via Close (✕) button
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
     await user.click(screen.getByRole('button', { name: 'Close publish confirmation' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    // Open again and dismiss via backdrop click
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
-    const backdrop = screen.getByRole('presentation');
-    fireEvent.click(backdrop);
+    // Dismiss via backdrop click
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
+    fireEvent.click(screen.getByRole('presentation'));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    // Open again and confirm publish!
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
-    await user.click(screen.getByRole('button', { name: /Yes, Publish Now!/i }));
+    // Confirm publish!
+    await user.click(screen.getByRole('button', { name: /Publish It/i }));
+    await user.click(screen.getByRole('button', { name: /Yes, Publish It!/i }));
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(onSendItem).toHaveBeenCalledTimes(1);
-    expect(onSendItem).toHaveBeenCalledWith(
+    expect(props.onPublishItem).toHaveBeenCalledTimes(1);
+    expect(props.onPublishItem).toHaveBeenCalledWith(
+      expect.any(String),
       expect.objectContaining({
         name: 'Diamond Sword',
         description: 'Slices through obsidian',
@@ -362,202 +380,88 @@ describe('ItemStudio', () => {
         rarity: 'rare',
         enchanted: false,
         pixels: DIAMOND_SWORD.pixels,
-      }),
-      { publish: true }
+      })
     );
     expect(playSound).toHaveBeenCalledWith('craft');
     expect(screen.getByText('📢 ITEM PUBLISHED TO REALM!')).toBeInTheDocument();
+
+    // Studio resets to blank canvas after publish
+    expect(screen.getByLabelText(/ITEM NAME/i)).toHaveValue('');
+    expect(screen.getByText('Draw on canvas!')).toBeInTheDocument();
+
+    // Toast can be dismissed
+    await user.click(screen.getByRole('button', { name: 'Dismiss notification' }));
+    expect(screen.queryByText('📢 ITEM PUBLISHED TO REALM!')).not.toBeInTheDocument();
   });
 
-  it('auto-saves studio draft after debounce, flushes on visibilitychange/unmount, resumes saved draft, and supports two-step Reset', () => {
-    vi.useFakeTimers();
-
-    // Pre-populate a saved draft to verify resuming on mount
-    const savedPixels = createBlankPixels();
-    savedPixels[10] = '#123456';
-    const initialSaved: StudioDraft = {
-      ...createDefaultStudioDraft(),
-      pixels: savedPixels,
-      name: 'Resumed Wand',
-      description: 'Casts lightning',
-      category: 'magic',
-      rarity: 'legendary',
-      enchanted: true,
-      mirrorMode: true,
-      updatedAt: 500,
-    };
-    saveStudioDraft(WORKSPACE_KEY, initialSaved);
-
-    const { unmount } = render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-      />
-    );
-
-    // Resumed state is loaded immediately
-    const nameInput = screen.getByLabelText(/ITEM NAME/i);
-    expect(nameInput).toHaveValue('Resumed Wand');
-    expect(screen.getByLabelText(/WHAT DOES IT DO/i)).toHaveValue('Casts lightning');
-    expect(screen.getByRole('button', { name: /Magic/i })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByRole('button', { name: 'Legendary' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByText('✓ Draft auto-saved')).toBeInTheDocument();
-
-    // Typing triggers 'Saving draft...' then persists after 250ms debounce
-    fireEvent.change(nameInput, { target: { value: 'Storm Wand' } });
-    expect(screen.getByText('⏳ Saving draft...')).toBeInTheDocument();
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('Resumed Wand');
-
-    act(() => {
-      vi.advanceTimersByTime(260);
-    });
-    expect(screen.getByText('✓ Draft auto-saved')).toBeInTheDocument();
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('Storm Wand');
-
-    // Pending change flushes synchronously on visibilitychange hidden
-    fireEvent.change(nameInput, { target: { value: 'Thunder Wand' } });
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      value: 'hidden',
-    });
-    fireEvent(document, new Event('visibilitychange'));
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('Thunder Wand');
-
-    // Pending change flushes synchronously on pagehide
-    fireEvent.change(nameInput, { target: { value: 'Gale Wand' } });
-    fireEvent(window, new Event('pagehide'));
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('Gale Wand');
-
-    // Two-step Reset button: first click asks confirmation, auto-resets after 3500ms if not confirmed
-    const resetBtn = screen.getByRole('button', { name: /Reset/i });
-    fireEvent.click(resetBtn);
-    expect(screen.getByRole('button', { name: /Tap again to clear/i })).toBeInTheDocument();
-    act(() => {
-      vi.advanceTimersByTime(3600);
-    });
-    expect(screen.getByRole('button', { name: /Reset/i })).toBeInTheDocument();
-
-    // Confirming two-step Reset clears the draft and persists blank state
-    fireEvent.click(screen.getByRole('button', { name: /Reset/i }));
-    fireEvent.click(screen.getByRole('button', { name: /Tap again to clear/i }));
-    expect(nameInput).toHaveValue('');
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('');
-    expect(playSound).toHaveBeenCalledWith('erase');
-
-    // Pending change flushes on unmount
-    fireEvent.change(nameInput, { target: { value: 'Unmount Saved' } });
-    unmount();
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('Unmount Saved');
-  });
-
-  it('supports editing an existing unpublished item without overwriting the separate new-item draft', async () => {
+  it('supports active unpublished item Delete confirmation modal (Keep Item, Escape, Yes Delete) and + New Item flushing without resurrecting deleted items', async () => {
     const user = userEvent.setup();
-    const onUpdateItem = vi.fn();
-    const onCancelEdit = vi.fn();
-
-    // Save a separate new-item draft first
-    const separateDraft: StudioDraft = {
-      ...createDefaultStudioDraft(),
-      name: 'Separate New Draft',
-      description: 'Should stay untouched',
-      updatedAt: 100,
-    };
-    saveStudioDraft(WORKSPACE_KEY, separateDraft);
-
-    const editingItem = makeEditingItem();
-
-    const { rerender } = render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-        editingItem={editingItem}
-        onUpdateItem={onUpdateItem}
-        onCancelEdit={onCancelEdit}
-      />
+    const activeItem = makeActiveItem();
+    saveStudioItemHistory(WORKSPACE_KEY, activeItem.id, {
+      undoStack: [createBlankPixels()],
+      redoStack: [],
+      updatedAt: 1000,
+    });
+    const onAutoSaveItem = vi.fn(
+      (
+        itemId: string | null,
+        _draft: CraftItemInput,
+        _meta: { creatorId: string; expectedWorkspaceKey: string }
+      ) => itemId ?? 'auto-created-1'
     );
+    const props = makeStudioProps({ activeItem, unpublishedCount: 1, onAutoSaveItem });
 
-    // Edit banner and buttons reflect edit mode
-    expect(
-      screen.getByRole('region', { name: `Editing unpublished item ${editingItem.name}` })
-    ).toBeInTheDocument();
-    expect(screen.getByText('✏️ Editing Saved Item')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Save Changes/i })).toBeInTheDocument();
+    const { rerender } = render(<ItemStudio {...props} />);
 
+    expect(screen.getByLabelText(/ITEM NAME/i)).toHaveValue('Frost Blade');
+    expect(screen.getByText('✓ Auto-saved')).toBeInTheDocument();
+    expect(screen.getByText('🔒 Unpublished')).toBeInTheDocument();
+
+    // Delete modal opens with safe focus on Keep Item; Escape cancels
     const nameInput = screen.getByLabelText(/ITEM NAME/i);
-    expect(nameInput).toHaveValue('Frost Blade');
+    await user.click(screen.getByRole('button', { name: /Delete Item/i }));
+    const deleteDialog = screen.getByRole('dialog');
+    expect(deleteDialog).toHaveAttribute('aria-modal', 'true');
+    expect(within(deleteDialog).getByText(/DELETE UNPUBLISHED ITEM\?/i)).toBeInTheDocument();
+    expect(within(deleteDialog).getByRole('button', { name: 'Keep Item' })).toHaveFocus();
 
-    // Modify name & save unpublished changes -> calls onUpdateItem with { publish: false } and plays 'xp'
-    await user.clear(nameInput);
-    await user.type(nameInput, 'Frost Blade MK2');
-    await user.click(screen.getByRole('button', { name: /Save Changes/i }));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(props.onDeleteItem).not.toHaveBeenCalled();
 
-    expect(onUpdateItem).toHaveBeenCalledTimes(1);
-    expect(onUpdateItem).toHaveBeenCalledWith(
-      editingItem.id,
-      expect.objectContaining({
-        name: 'Frost Blade MK2',
-        description: 'Freezes creepers in place',
-        category: 'weapon',
-        rarity: 'epic',
-        enchanted: true,
-      }),
-      { publish: false }
+    // Synchronous edit + immediate Delete (<250ms) -> pending autosave must be cancelled and NOT fire after delete
+    const callCountBeforeDelete = onAutoSaveItem.mock.calls.length;
+    fireEvent.change(nameInput, { target: { value: 'Frost Blade!' } });
+    fireEvent.click(screen.getByRole('button', { name: /Delete Item/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Yes, Delete/i }));
+
+    expect(props.onDeleteItem).toHaveBeenCalledWith(activeItem.id);
+    expect(screen.getByLabelText(/ITEM NAME/i)).toHaveValue('');
+    expect(loadStudioItemHistory(WORKSPACE_KEY, activeItem.id).undoStack).toHaveLength(0);
+
+    await new Promise((r) => setTimeout(r, 320));
+    expect(onAutoSaveItem).toHaveBeenCalledTimes(callCountBeforeDelete);
+
+    // Load a second unpublished item and verify + New Item flushes pending edits before clearing
+    const secondItem = makeActiveItem({ id: 'item-draft-2', name: 'Flame Hammer' });
+    rerender(<ItemStudio {...props} activeItem={secondItem} unpublishedCount={1} />);
+    const secondNameInput = screen.getByLabelText(/ITEM NAME/i);
+    await user.clear(secondNameInput);
+    await user.type(secondNameInput, 'Flame Hammer MK2');
+    await user.click(screen.getByRole('button', { name: /New Item/i }));
+    expect(props.onAutoSaveItem).toHaveBeenLastCalledWith(
+      secondItem.id,
+      expect.objectContaining({ name: 'Flame Hammer MK2' }),
+      { creatorId: CURRENT_PLAYER.id, expectedWorkspaceKey: WORKSPACE_KEY }
     );
-    expect(playSound).toHaveBeenCalledWith('xp');
-    expect(screen.getByText('💾 UNPUBLISHED CHANGES SAVED!')).toBeInTheDocument();
-
-    // Separate new-item draft in localStorage was NOT overwritten
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('Separate New Draft');
-
-    // Two-step Revert restores original editingItem values
-    await user.click(screen.getByRole('button', { name: /Revert/i }));
-    expect(screen.getByRole('button', { name: /Tap again to revert/i })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /Tap again to revert/i }));
-    expect(nameInput).toHaveValue('Frost Blade');
-    expect(playSound).toHaveBeenCalledWith('erase');
-
-    // Publish existing item -> calls onUpdateItem with { publish: true } and plays 'craft'
-    await user.click(screen.getByRole('button', { name: /Publish Item/i }));
-    await user.click(screen.getByRole('button', { name: /Yes, Publish Now!/i }));
-    expect(onUpdateItem).toHaveBeenLastCalledWith(
-      editingItem.id,
-      expect.objectContaining({ name: 'Frost Blade' }),
-      { publish: true }
-    );
-    expect(playSound).toHaveBeenCalledWith('craft');
-    expect(screen.getByText('📢 ITEM PUBLISHED TO REALM!')).toBeInTheDocument();
-
-    // Cancel Edit invokes onCancelEdit
-    await user.click(screen.getByRole('button', { name: /Cancel Edit/i }));
-    expect(onCancelEdit).toHaveBeenCalledTimes(1);
-
-    // Exiting edit mode (editingItem -> null) cleanly restores the separate new-item draft
-    rerender(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-        editingItem={null}
-        onUpdateItem={onUpdateItem}
-        onCancelEdit={onCancelEdit}
-      />
-    );
-    expect(screen.queryByText('✏️ Editing Saved Item')).not.toBeInTheDocument();
-    expect(screen.getByLabelText(/ITEM NAME/i)).toHaveValue('Separate New Draft');
-    expect(screen.getByLabelText(/WHAT DOES IT DO/i)).toHaveValue('Should stay untouched');
+    expect(props.onStartNewItem).toHaveBeenCalledTimes(1);
   });
 
-  it('transitions smoothly from new-item draft -> editing item A -> editing item B and auto-dismisses toast', () => {
+  it('switches smoothly between unpublished items (item A -> item B -> blank) and auto-dismisses publish toast', () => {
     vi.useFakeTimers();
 
-    const itemA = makeEditingItem({ id: 'item-a', name: 'Item Alpha', rarity: 'common' });
-    const itemB = makeEditingItem({
+    const itemA = makeActiveItem({ id: 'item-a', name: 'Item Alpha', rarity: 'common' });
+    const itemB = makeActiveItem({
       id: 'item-b',
       name: 'Item Beta',
       category: 'potion',
@@ -565,45 +469,19 @@ describe('ItemStudio', () => {
       enchanted: false,
     });
 
-    const { rerender } = render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-        editingItem={null}
-      />
-    );
+    const props = makeStudioProps({ activeItem: itemA });
+    const { rerender } = render(<ItemStudio {...props} />);
 
-    // Type a pending unsaved change on the new-item draft
+    // Type a pending change on Item Alpha, then switch to Item Beta -> flushes Item Alpha first
     fireEvent.change(screen.getByLabelText(/ITEM NAME/i), {
-      target: { value: 'Pending Draft Before Edit' },
+      target: { value: 'Item Alpha Updated' },
     });
 
-    // Entering edit mode flushes the pending new-item draft before loading Item Alpha
-    rerender(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-        editingItem={itemA}
-      />
-    );
-    expect(loadStudioDraft(WORKSPACE_KEY).name).toBe('Pending Draft Before Edit');
-    expect(screen.getByLabelText(/ITEM NAME/i)).toHaveValue('Item Alpha');
-
-    // Switching directly from Item Alpha -> Item Beta updates all fields
-    const onUpdateItem = vi.fn();
-    rerender(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-        editingItem={itemB}
-        onUpdateItem={onUpdateItem}
-      />
+    rerender(<ItemStudio {...props} activeItem={itemB} />);
+    expect(props.onAutoSaveItem).toHaveBeenCalledWith(
+      'item-a',
+      expect.objectContaining({ name: 'Item Alpha Updated' }),
+      { creatorId: CURRENT_PLAYER.id, expectedWorkspaceKey: WORKSPACE_KEY }
     );
     expect(screen.getByLabelText(/ITEM NAME/i)).toHaveValue('Item Beta');
     expect(screen.getByRole('button', { name: /^🧪\s*Potion$/ })).toHaveAttribute(
@@ -612,29 +490,21 @@ describe('ItemStudio', () => {
     );
     expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
 
-    // Save changes shows toast which auto-dismisses after 4500ms
-    fireEvent.click(screen.getByRole('button', { name: /Save Changes/i }));
-    expect(screen.getByText('💾 UNPUBLISHED CHANGES SAVED!')).toBeInTheDocument();
+    // Publish shows celebratory toast which auto-dismisses after 4500ms
+    fireEvent.click(screen.getByRole('button', { name: /Publish It/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Yes, Publish It!/i }));
+    expect(screen.getByText('📢 ITEM PUBLISHED TO REALM!')).toBeInTheDocument();
     act(() => {
       vi.advanceTimersByTime(4600);
     });
-    expect(screen.queryByText('💾 UNPUBLISHED CHANGES SAVED!')).not.toBeInTheDocument();
+    expect(screen.queryByText('📢 ITEM PUBLISHED TO REALM!')).not.toBeInTheDocument();
   });
 
-  it('defaults to Most Recent palette and persists drawn recent colors across edit mode and remount (without saving unselected-only picks)', async () => {
+  it('defaults to Most Recent palette and persists drawn recent colors across active items and remount (without saving unselected-only picks)', async () => {
     const user = userEvent.setup();
-    const editingItem = makeEditingItem({ id: 'edit-recent', name: 'Color Staff' });
+    const activeItem = makeActiveItem({ id: 'edit-recent', name: 'Color Staff' });
 
-    const { unmount } = render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-        editingItem={editingItem}
-        onUpdateItem={vi.fn()}
-      />
-    );
+    const { unmount } = render(<ItemStudio {...makeStudioProps({ activeItem, unpublishedCount: 1 })} />);
 
     const paletteSelect = screen.getByRole('combobox', {
       name: 'Choose Minecraft color palette',
@@ -670,7 +540,7 @@ describe('ItemStudio', () => {
       }
     };
 
-    // Switch to Gold (value '2') while in edit mode:
+    // Switch to Gold (value '2') while working on an item:
     // Select #4d3108 without drawing (should NOT be saved), then select & draw #d99b14 and #f5bd27
     await user.selectOptions(paletteSelect, '2');
     await user.click(screen.getByRole('button', { name: 'Select color #4d3108' }));
@@ -679,22 +549,16 @@ describe('ItemStudio', () => {
     await user.click(screen.getByRole('button', { name: 'Select color #f5bd27' }));
     drawCell(1, 0, 2);
 
-    // Unmount and remount in normal draft mode -> drawn recent colors persisted even from edit mode
+    // Unmount and remount on a fresh blank canvas -> drawn recent colors persisted
     unmount();
 
-    render(
-      <ItemStudio
-        workspaceKey={WORKSPACE_KEY}
-        currentPlayer={CURRENT_PLAYER}
-        otherPlayers={OTHER_PLAYERS}
-        onSendItem={vi.fn()}
-      />
-    );
+    render(<ItemStudio {...makeStudioProps()} />);
 
     const remountedSelect = screen.getByRole('combobox', {
       name: 'Choose Minecraft color palette',
     });
-    expect(remountedSelect).toHaveValue('0');
+    expect(remountedSelect).toHaveValue('2');
+    await user.selectOptions(remountedSelect, '0');
     expect(screen.getByRole('button', { name: 'Select color #f5bd27' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Select color #d99b14' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Select color #4d3108' })).not.toBeInTheDocument();

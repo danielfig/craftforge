@@ -12,6 +12,7 @@ import {
 import { AVATARS, renderPixelsToDataUrl } from '../assets/textures';
 import {
   MAX_VOTE_CHANGES,
+  canDeleteItem,
   canEditItem,
   canPlayerChangeVote,
   canPublishItem,
@@ -19,10 +20,12 @@ import {
   canVoteOnItem,
   formatAverageScore,
   getItemAverageGrade,
+  getItemDisplayName,
   getItemVotes,
   isDemoItem,
   isItemPublished,
   isItemVisibleToPlayer,
+  validateItemForPublish,
 } from '../store/itemStore';
 import { playSound } from '../utils/sounds';
 
@@ -32,6 +35,7 @@ export interface SharedChestProps {
   currentPlayerId: PlayerId;
   onEditItem: (itemId: string) => void;
   onPublishItem: (itemId: string) => void;
+  onDeleteItem: (itemId: string) => void;
   onToggleHideItem?: (itemId: string) => void;
   onVoteItem?: (itemId: string, score: number, comment: string) => void;
   initialFilter?: ChestFilterMode;
@@ -107,6 +111,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   currentPlayerId,
   onEditItem,
   onPublishItem,
+  onDeleteItem,
   onToggleHideItem,
   onVoteItem,
   initialFilter,
@@ -123,8 +128,16 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   const [modalComment, setModalComment] = useState<string>('');
   const [showVoteEditor, setShowVoteEditor] = useState<boolean>(false);
   const [confirmCardPublishId, setConfirmCardPublishId] = useState<string | null>(null);
+  const [confirmCardDeleteId, setConfirmCardDeleteId] = useState<string | null>(null);
   const [confirmModalPublish, setConfirmModalPublish] = useState<boolean>(false);
+  const [confirmModalDelete, setConfirmModalDelete] = useState<boolean>(false);
   const [justRevealedItemId, setJustRevealedItemId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialFilter) {
+      setFilter(initialFilter);
+    }
+  }, [initialFilter]);
 
   const playerList = useMemo(() => Object.values(players), [players]);
 
@@ -154,10 +167,12 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     [playerVisibleItems, currentPlayerId]
   );
 
-  // Clear pending publish confirmations and reveal state if player switches
+  // Clear pending publish/delete confirmations and reveal state if player switches
   useEffect(() => {
     setConfirmCardPublishId(null);
+    setConfirmCardDeleteId(null);
     setConfirmModalPublish(false);
+    setConfirmModalDelete(false);
     setJustRevealedItemId(null);
   }, [currentPlayerId]);
 
@@ -283,6 +298,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
       if (e.key === 'Escape') {
         setInspectItemId(null);
         setConfirmModalPublish(false);
+        setConfirmModalDelete(false);
         setJustRevealedItemId(null);
       }
     };
@@ -293,6 +309,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
   const handleFilterChange = (next: ChestFilterMode) => {
     playSound('click');
     setConfirmCardPublishId(null);
+    setConfirmCardDeleteId(null);
     setFilter(next);
     onFilterChange?.(next);
   };
@@ -308,6 +325,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
     if (!target) return;
     playSound('chest');
     setConfirmModalPublish(false);
+    setConfirmModalDelete(false);
     setJustRevealedItemId(null);
     setInspectItemId(itemId);
     const canVote = canVoteOnItem(target, currentPlayerId);
@@ -406,6 +424,17 @@ export const SharedChest: React.FC<SharedChestProps> = ({
           color: #e9d2ff;
           text-align: center;
         }
+        .cf-unpublished-card-hint-warn {
+          background-color: rgba(66, 38, 10, 0.78);
+          border-color: rgba(255, 196, 61, 0.65);
+          color: #ffe699;
+        }
+        .cf-card-actions-wrap {
+          width: 100%;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
         .cf-card-actions {
           width: 100%;
           display: flex;
@@ -413,7 +442,19 @@ export const SharedChest: React.FC<SharedChestProps> = ({
           flex-wrap: wrap;
         }
         .cf-card-action-btn {
-          flex: 1 1 0;
+          flex: 1 1 76px;
+          min-width: 0;
+          min-height: 36px;
+          padding: 5px 6px;
+          font-size: 0.66rem;
+          white-space: nowrap;
+        }
+        .cf-card-delete-row {
+          width: 100%;
+          display: flex;
+        }
+        .cf-card-delete-btn {
+          width: 100%;
           min-height: 36px;
           padding: 5px 8px;
           font-size: 0.68rem;
@@ -435,6 +476,22 @@ export const SharedChest: React.FC<SharedChestProps> = ({
           color: #fff2b2;
           text-align: center;
         }
+        .cf-delete-confirm-box {
+          width: 100%;
+          padding: 8px;
+          background-color: rgba(44, 10, 14, 0.95);
+          border: 2px solid #ff5555;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .cf-delete-confirm-text {
+          font-family: 'VT323', monospace;
+          font-size: 1.05rem;
+          line-height: 1.15;
+          color: #ffd0d0;
+          text-align: center;
+        }
         .cf-modal-unpublished-panel {
           background:
             repeating-linear-gradient(
@@ -454,6 +511,14 @@ export const SharedChest: React.FC<SharedChestProps> = ({
         .cf-modal-publish-confirm {
           background-color: rgba(18, 10, 30, 0.95);
           border: 2px solid #ffd700;
+          padding: 12px 14px;
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .cf-modal-delete-confirm {
+          background-color: rgba(44, 10, 14, 0.96);
+          border: 2px solid #ff5555;
           padding: 12px 14px;
           display: flex;
           flex-direction: column;
@@ -713,7 +778,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
             }}
           >
             {filter === 'unpublished'
-              ? 'No unpublished items right now. Save a private draft in the Item Studio to edit before publishing!'
+              ? 'No unpublished items right now. Start drawing or naming an item in the Item Studio — it auto-saves here privately!'
               : filter.startsWith('player:')
                 ? (() => {
                     const targetId = filter.slice('player:'.length);
@@ -732,6 +797,12 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               const published = isItemPublished(item);
               const canEdit = canEditItem(item, currentPlayerId);
               const canPublish = canPublishItem(item, currentPlayerId);
+              const canDelete = canDeleteItem(item, currentPlayerId);
+              const publishCheck = !published
+                ? validateItemForPublish(item)
+                : { valid: true, missingArt: false, missingName: false };
+              const displayName = getItemDisplayName(item);
+              const itemHasPixels = item.pixels.some((p) => p !== '');
               const creatorVisible = canSeeItemCreator(item, currentPlayerId);
               const isMyItem = !demo && item.creatorId === currentPlayerId;
               const creator =
@@ -742,6 +813,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               const badgeStyle = isGraded ? getScoreBadgeStyle(avgInfo.average as number) : null;
               const myVote = published ? getItemVotes(item)[currentPlayerId] : undefined;
               const isConfirmingPublish = confirmCardPublishId === item.id;
+              const isConfirmingDelete = confirmCardDeleteId === item.id;
 
               return (
                 <div
@@ -845,16 +917,25 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       overflow: 'hidden',
                     }}
                   >
-                    <img
-                      src={pixelUrls[item.id]}
-                      alt={item.name}
-                      className="mc-pixelated"
-                      style={{
-                        width: '78px',
-                        height: '78px',
-                        imageRendering: 'pixelated',
-                      }}
-                    />
+                    {itemHasPixels ? (
+                      <img
+                        src={pixelUrls[item.id]}
+                        alt={displayName}
+                        className="mc-pixelated"
+                        style={{
+                          width: '78px',
+                          height: '78px',
+                          imageRendering: 'pixelated',
+                        }}
+                      />
+                    ) : (
+                      <span
+                        aria-label="No pixel art yet"
+                        style={{ fontSize: '2.2rem', lineHeight: 1, opacity: 0.9 }}
+                      >
+                        ✏️
+                      </span>
+                    )}
                   </div>
 
                   {/* Item Name */}
@@ -870,21 +951,26 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                     }}
-                    title={item.name}
+                    title={displayName}
                   >
-                    {item.name}
+                    {displayName}
                   </div>
 
-                  {/* Unpublished Helper Text + Creator-Only Edit/Publish Controls */}
+                  {/* Unpublished Helper Text + Creator-Only Edit/Publish/Delete Controls */}
                   {!published && (
                     <>
-                      <div className="cf-unpublished-card-hint">
-                        PRIVATE — Only you can see this. Publish to share &amp; allow voting (locks
-                        editing).
+                      <div
+                        className={`cf-unpublished-card-hint ${
+                          !publishCheck.valid ? 'cf-unpublished-card-hint-warn' : ''
+                        }`}
+                      >
+                        {!publishCheck.valid
+                          ? publishCheck.shortHint || 'Add art & a name to publish'
+                          : 'PRIVATE — Only you can see this. Publish to share & allow voting.'}
                       </div>
 
-                      {(canEdit || canPublish) &&
-                        (isConfirmingPublish && canPublish ? (
+                      {(canEdit || canPublish || canDelete) &&
+                        (isConfirmingPublish && canPublish && publishCheck.valid ? (
                           <div
                             className="cf-publish-confirm-box"
                             onClick={(e) => e.stopPropagation()}
@@ -903,7 +989,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                   onPublishItem(item.id);
                                 }}
                               >
-                                ✓ Confirm Publish
+                                ✓ Publish
                               </button>
                               <button
                                 type="button"
@@ -918,37 +1004,100 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                               </button>
                             </div>
                           </div>
-                        ) : (
+                        ) : isConfirmingDelete && canDelete ? (
                           <div
-                            className="cf-card-actions"
+                            className="cf-delete-confirm-box"
                             onClick={(e) => e.stopPropagation()}
                           >
-                            {canEdit && (
+                            <div className="cf-delete-confirm-text">
+                              Delete &ldquo;{displayName}&rdquo; forever? Cannot be undone.
+                            </div>
+                            <div className="cf-card-actions">
                               <button
                                 type="button"
-                                className="mc-btn mc-btn-gold cf-card-action-btn"
+                                className="mc-btn mc-btn-red cf-card-action-btn"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playSound('erase');
+                                  setConfirmCardDeleteId(null);
+                                  onDeleteItem(item.id);
+                                }}
+                              >
+                                🗑️ Delete
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn cf-card-action-btn"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   playSound('click');
-                                  setConfirmCardPublishId(null);
-                                  onEditItem(item.id);
+                                  setConfirmCardDeleteId(null);
                                 }}
                               >
-                                ✏️ Edit
+                                Keep
                               </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            className="cf-card-actions-wrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {(canEdit || canPublish) && (
+                              <div className="cf-card-actions">
+                                {canEdit && (
+                                  <button
+                                    type="button"
+                                    className="mc-btn mc-btn-gold cf-card-action-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      playSound('click');
+                                      setConfirmCardPublishId(null);
+                                      setConfirmCardDeleteId(null);
+                                      onEditItem(item.id);
+                                    }}
+                                  >
+                                    ✏️ Edit
+                                  </button>
+                                )}
+                                {canPublish && (
+                                  <button
+                                    type="button"
+                                    disabled={!publishCheck.valid}
+                                    title={
+                                      publishCheck.valid
+                                        ? 'Publish to your Realm'
+                                        : publishCheck.error
+                                    }
+                                    className="mc-btn mc-btn-green cf-card-action-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (!publishCheck.valid) return;
+                                      playSound('click');
+                                      setConfirmCardDeleteId(null);
+                                      setConfirmCardPublishId(item.id);
+                                    }}
+                                  >
+                                    🚀 Publish
+                                  </button>
+                                )}
+                              </div>
                             )}
-                            {canPublish && (
-                              <button
-                                type="button"
-                                className="mc-btn mc-btn-green cf-card-action-btn"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  playSound('click');
-                                  setConfirmCardPublishId(item.id);
-                                }}
-                              >
-                                🚀 Publish
-                              </button>
+                            {canDelete && (
+                              <div className="cf-card-delete-row">
+                                <button
+                                  type="button"
+                                  className="mc-btn mc-btn-red cf-card-delete-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    playSound('click');
+                                    setConfirmCardPublishId(null);
+                                    setConfirmCardDeleteId(item.id);
+                                  }}
+                                >
+                                  🗑️ Delete
+                                </button>
+                              </div>
                             )}
                           </div>
                         ))}
@@ -1095,11 +1244,12 @@ export const SharedChest: React.FC<SharedChestProps> = ({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label={`Inspect ${inspectItem.name}`}
+          aria-label={`Inspect ${getItemDisplayName(inspectItem)}`}
           onClick={() => {
             playSound('click');
             setInspectItemId(null);
             setConfirmModalPublish(false);
+            setConfirmModalDelete(false);
             setJustRevealedItemId(null);
           }}
           style={{
@@ -1147,7 +1297,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                     lineHeight: 1.4,
                   }}
                 >
-                  {inspectItem.name}
+                  {getItemDisplayName(inspectItem)}
                 </h3>
                 <div
                   style={{
@@ -1184,6 +1334,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                   playSound('click');
                   setInspectItemId(null);
                   setConfirmModalPublish(false);
+                  setConfirmModalDelete(false);
                   setJustRevealedItemId(null);
                 }}
                 style={{
@@ -1212,16 +1363,25 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                   overflow: 'hidden',
                 }}
               >
-                <img
-                  src={pixelUrls[inspectItem.id]}
-                  alt={inspectItem.name}
-                  className="mc-pixelated"
-                  style={{
-                    width: '144px',
-                    height: '144px',
-                    imageRendering: 'pixelated',
-                  }}
-                />
+                {inspectItem.pixels.some((p) => p !== '') ? (
+                  <img
+                    src={pixelUrls[inspectItem.id]}
+                    alt={getItemDisplayName(inspectItem)}
+                    className="mc-pixelated"
+                    style={{
+                      width: '144px',
+                      height: '144px',
+                      imageRendering: 'pixelated',
+                    }}
+                  />
+                ) : (
+                  <span
+                    aria-label="No pixel art yet"
+                    style={{ fontSize: '3.4rem', lineHeight: 1, opacity: 0.9 }}
+                  >
+                    ✏️
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1240,12 +1400,17 @@ export const SharedChest: React.FC<SharedChestProps> = ({
               {inspectItem.description || 'No description written.'}
             </div>
 
-            {/* Creator & Voting / Draft Metadata */}
+            {/* Creator & Voting / Unpublished Metadata */}
             {(() => {
+              const inspectDisplayName = getItemDisplayName(inspectItem);
               const inspectIsDemo = isDemoItem(inspectItem);
               const inspectPublished = isItemPublished(inspectItem);
               const inspectCanEdit = canEditItem(inspectItem, currentPlayerId);
               const inspectCanPublish = canPublishItem(inspectItem, currentPlayerId);
+              const inspectCanDelete = canDeleteItem(inspectItem, currentPlayerId);
+              const inspectPublishCheck = !inspectPublished
+                ? validateItemForPublish(inspectItem)
+                : { valid: true, missingArt: false, missingName: false };
               const inspectCanVote = canVoteOnItem(inspectItem, currentPlayerId);
               const inspectCreatorVisible = canSeeItemCreator(inspectItem, currentPlayerId);
               const inspectCreator =
@@ -1430,7 +1595,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                       </div>
                     )}
 
-                  {/* Unpublished Private Draft Controls OR Published Votes & Breakdown */}
+                  {/* Unpublished Private Item Controls OR Published Votes & Breakdown */}
                   {!inspectPublished ? (
                     <div className="cf-modal-unpublished-panel">
                       <div
@@ -1449,7 +1614,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                             color: '#ffe28a',
                           }}
                         >
-                          🔒 UNPUBLISHED DRAFT — PRIVATE
+                          🔒 UNPUBLISHED ITEM — PRIVATE
                         </span>
                         <span className="mc-badge cf-private-badge">NOT OPEN FOR VOTING</span>
                       </div>
@@ -1468,8 +1633,25 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                         on it, and editing is permanently locked.
                       </p>
 
-                      {(inspectCanEdit || inspectCanPublish) &&
-                        (confirmModalPublish && inspectCanPublish ? (
+                      {!inspectPublishCheck.valid && (
+                        <div
+                          role="status"
+                          style={{
+                            padding: '8px 12px',
+                            backgroundColor: 'rgba(66, 38, 10, 0.85)',
+                            border: '2px solid #f0b429',
+                            fontFamily: "'VT323', monospace",
+                            fontSize: '1.2rem',
+                            color: '#ffe8a3',
+                            lineHeight: 1.25,
+                          }}
+                        >
+                          ⚠️ {inspectPublishCheck.error}
+                        </div>
+                      )}
+
+                      {(inspectCanEdit || inspectCanPublish || inspectCanDelete) &&
+                        (confirmModalPublish && inspectCanPublish && inspectPublishCheck.valid ? (
                           <div className="cf-modal-publish-confirm">
                             <div
                               style={{
@@ -1489,7 +1671,7 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                 lineHeight: 1.25,
                               }}
                             >
-                              Once you publish &ldquo;{inspectItem.name}&rdquo;, everyone in your
+                              Once you publish &ldquo;{inspectDisplayName}&rdquo;, everyone in your
                               Realm can see and vote on it, and editing will no longer be possible.
                             </p>
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
@@ -1526,6 +1708,64 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                               </button>
                             </div>
                           </div>
+                        ) : confirmModalDelete && inspectCanDelete ? (
+                          <div className="cf-modal-delete-confirm">
+                            <div
+                              style={{
+                                fontFamily: "'Silkscreen', monospace",
+                                fontSize: '0.76rem',
+                                color: '#ff7777',
+                              }}
+                            >
+                              🗑️ DELETE UNPUBLISHED ITEM?
+                            </div>
+                            <p
+                              style={{
+                                margin: 0,
+                                fontFamily: "'VT323', monospace",
+                                fontSize: '1.22rem',
+                                color: '#ffd0d0',
+                                lineHeight: 1.25,
+                              }}
+                            >
+                              Permanently delete &ldquo;{inspectDisplayName}&rdquo;? This cannot be
+                              undone.
+                            </p>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-red"
+                                onClick={() => {
+                                  playSound('erase');
+                                  setConfirmModalDelete(false);
+                                  setInspectItemId(null);
+                                  onDeleteItem(inspectItem.id);
+                                }}
+                                style={{
+                                  flex: '1 1 180px',
+                                  minHeight: '46px',
+                                  fontSize: '0.78rem',
+                                }}
+                              >
+                                🗑️ Yes, Delete
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn"
+                                onClick={() => {
+                                  playSound('click');
+                                  setConfirmModalDelete(false);
+                                }}
+                                style={{
+                                  flex: '0 1 auto',
+                                  minHeight: '46px',
+                                  fontSize: '0.78rem',
+                                }}
+                              >
+                                Keep Item
+                              </button>
+                            </div>
+                          </div>
                         ) : (
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
                             {inspectCanEdit && (
@@ -1535,11 +1775,12 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                                 onClick={() => {
                                   playSound('click');
                                   setConfirmModalPublish(false);
+                                  setConfirmModalDelete(false);
                                   setInspectItemId(null);
                                   onEditItem(inspectItem.id);
                                 }}
                                 style={{
-                                  flex: '1 1 160px',
+                                  flex: '1 1 140px',
                                   minHeight: '46px',
                                   fontSize: '0.8rem',
                                 }}
@@ -1550,18 +1791,44 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                             {inspectCanPublish && (
                               <button
                                 type="button"
+                                disabled={!inspectPublishCheck.valid}
+                                title={
+                                  inspectPublishCheck.valid
+                                    ? 'Publish to your Realm'
+                                    : inspectPublishCheck.error
+                                }
                                 className="mc-btn mc-btn-green"
                                 onClick={() => {
+                                  if (!inspectPublishCheck.valid) return;
                                   playSound('click');
+                                  setConfirmModalDelete(false);
                                   setConfirmModalPublish(true);
                                 }}
                                 style={{
-                                  flex: '1 1 160px',
+                                  flex: '1 1 140px',
                                   minHeight: '46px',
                                   fontSize: '0.8rem',
                                 }}
                               >
                                 🚀 Publish Item
+                              </button>
+                            )}
+                            {inspectCanDelete && (
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-red"
+                                onClick={() => {
+                                  playSound('click');
+                                  setConfirmModalPublish(false);
+                                  setConfirmModalDelete(true);
+                                }}
+                                style={{
+                                  flex: '0 1 auto',
+                                  minHeight: '46px',
+                                  fontSize: '0.8rem',
+                                }}
+                              >
+                                🗑️ Delete
                               </button>
                             )}
                           </div>
@@ -2152,8 +2419,11 @@ export const SharedChest: React.FC<SharedChestProps> = ({
                   </div>
                   )}
 
-                  {/* Creator-Only Hide / Unhide Action (disabled for demo items) */}
-                  {onToggleHideItem && !inspectIsDemo && inspectItem.creatorId === currentPlayerId && (
+                  {/* Creator-Only Hide / Unhide Action (published non-demo items only; unpublished items use Delete) */}
+                  {onToggleHideItem &&
+                    inspectPublished &&
+                    !inspectIsDemo &&
+                    inspectItem.creatorId === currentPlayerId && (
                     <div
                       style={{
                         borderTop: '2px solid rgba(255,255,255,0.15)',

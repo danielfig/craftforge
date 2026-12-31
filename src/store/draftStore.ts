@@ -2,23 +2,33 @@ import {
   ActiveTab,
   ChestFilterMode,
   ChestSortMode,
+  CraftItemInput,
   DrawTool,
   InboxQueueFilter,
   ItemCategory,
   ItemRarity,
   PlayerId,
-  StudioDraft,
+  StudioEditorPrefs,
+  StudioItemHistory,
   VoteDraft,
   WorkspaceScreenState,
 } from '../types';
 import { COLOR_PALETTES } from '../assets/templates';
-import { sanitizeRealmCode } from './itemStore';
+import {
+  DEFAULT_ITEM_CATEGORY,
+  DEFAULT_ITEM_RARITY,
+  hasDraftableItemContent,
+  sanitizeRealmCode,
+} from './itemStore';
 
-const STUDIO_DRAFT_PREFIX = 'craftforge_studio_draft_v1:';
+const LEGACY_STUDIO_DRAFT_PREFIX = 'craftforge_studio_draft_v1:';
+const STUDIO_PREFS_PREFIX = 'craftforge_studio_prefs_v1:';
+const STUDIO_HISTORY_PREFIX = 'craftforge_studio_history_v1:';
 const SCREEN_STATE_PREFIX = 'craftforge_screen_state_v1:';
 const RECENT_COLORS_PREFIX = 'craftforge_recent_colors_v1:';
 const GRID_PIXEL_COUNT = 256;
 const MAX_STORED_HISTORY = 20;
+const MAX_STORED_HISTORY_ITEMS = 5;
 const MAX_STORED_VOTE_DRAFTS = 50;
 export const RECENT_PALETTE_IDX = 0;
 export const MAX_RECENT_COLORS = 8;
@@ -56,6 +66,31 @@ const VALID_CHEST_FILTERS = new Set<string>([
   'hidden',
 ]);
 const VALID_CHEST_SORTS = new Set<ChestSortMode>(['newest', 'highest']);
+
+interface LegacyStudioDraftRaw {
+  pixels?: unknown;
+  name?: unknown;
+  description?: unknown;
+  category?: unknown;
+  rarity?: unknown;
+  enchanted?: unknown;
+  tool?: unknown;
+  selectedPaletteIdx?: unknown;
+  activeColor?: unknown;
+  recentColors?: unknown;
+  mirrorMode?: unknown;
+  showGrid?: unknown;
+  undoStack?: unknown;
+  redoStack?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface LegacyMigratedDraft {
+  input: CraftItemInput;
+  undoStack: string[][];
+  redoStack: string[][];
+  updatedAt: number;
+}
 
 export function getWorkspaceDraftKey(
   realmCode: string,
@@ -142,158 +177,322 @@ export function saveRecentColors(workspaceKey: string, colors: string[]): void {
   }
 }
 
-export function createDefaultStudioDraft(): StudioDraft {
+export function createDefaultStudioEditorPrefs(): StudioEditorPrefs {
   return {
     version: 1,
-    pixels: createBlankPixels(),
-    name: '',
-    description: '',
-    category: 'weapon',
-    rarity: 'rare',
-    enchanted: false,
     tool: 'pencil',
     selectedPaletteIdx: RECENT_PALETTE_IDX,
     activeColor: DEFAULT_ACTIVE_COLOR,
     recentColors: [],
     mirrorMode: false,
     showGrid: true,
-    undoStack: [],
-    redoStack: [],
     updatedAt: 0,
   };
 }
 
-export function hasStudioDraftContent(
-  draft: Pick<StudioDraft, 'pixels' | 'name' | 'description' | 'enchanted'>
-): boolean {
-  return (
-    draft.pixels.some((p) => p !== '') ||
-    draft.name.trim().length > 0 ||
-    draft.description.trim().length > 0 ||
-    Boolean(draft.enchanted)
-  );
+function normalizeStudioEditorPrefs(raw: unknown, storedRecent: string[] = []): StudioEditorPrefs {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ...createDefaultStudioEditorPrefs(),
+      recentColors: storedRecent,
+    };
+  }
+  const parsed = raw as Partial<Record<keyof StudioEditorPrefs, unknown>>;
+
+  // Index 0 is "Most Recent"; indices 1..COLOR_PALETTES.length map to COLOR_PALETTES[idx - 1].
+  const maxPaletteIdx = COLOR_PALETTES.length;
+  const rawPaletteIdx =
+    typeof parsed.selectedPaletteIdx === 'number' && Number.isFinite(parsed.selectedPaletteIdx)
+      ? Math.floor(parsed.selectedPaletteIdx)
+      : RECENT_PALETTE_IDX;
+  const selectedPaletteIdx = Math.max(RECENT_PALETTE_IDX, Math.min(maxPaletteIdx, rawPaletteIdx));
+
+  const tool =
+    typeof parsed.tool === 'string' && VALID_TOOLS.has(parsed.tool as DrawTool)
+      ? (parsed.tool as DrawTool)
+      : 'pencil';
+
+  const activeColor =
+    typeof parsed.activeColor === 'string' && HEX_COLOR_RE.test(parsed.activeColor)
+      ? parsed.activeColor
+      : DEFAULT_ACTIVE_COLOR;
+
+  const recentColors =
+    storedRecent.length > 0 ? storedRecent : normalizeRecentColors(parsed.recentColors);
+
+  return {
+    version: 1,
+    tool,
+    selectedPaletteIdx,
+    activeColor,
+    recentColors,
+    mirrorMode: Boolean(parsed.mirrorMode),
+    showGrid: typeof parsed.showGrid === 'boolean' ? parsed.showGrid : true,
+    updatedAt:
+      typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+        ? parsed.updatedAt
+        : 0,
+  };
 }
 
-export function loadStudioDraft(workspaceKey: string): StudioDraft {
+export function loadStudioEditorPrefs(workspaceKey: string): StudioEditorPrefs {
   const storedRecent = loadRecentColors(workspaceKey);
   try {
-    const raw = localStorage.getItem(STUDIO_DRAFT_PREFIX + workspaceKey);
+    const raw = localStorage.getItem(STUDIO_PREFS_PREFIX + workspaceKey);
     if (!raw) {
       return {
-        ...createDefaultStudioDraft(),
+        ...createDefaultStudioEditorPrefs(),
         recentColors: storedRecent,
       };
     }
-    const parsed = JSON.parse(raw) as Partial<Record<keyof StudioDraft, unknown>>;
-    if (!parsed || typeof parsed !== 'object') {
-      return {
-        ...createDefaultStudioDraft(),
-        recentColors: storedRecent,
-      };
-    }
-
-    // Index 0 is "Most Recent"; indices 1..COLOR_PALETTES.length map to COLOR_PALETTES[idx - 1].
-    const maxPaletteIdx = COLOR_PALETTES.length;
-    const rawPaletteIdx =
-      typeof parsed.selectedPaletteIdx === 'number' && Number.isFinite(parsed.selectedPaletteIdx)
-        ? Math.floor(parsed.selectedPaletteIdx)
-        : RECENT_PALETTE_IDX;
-    const selectedPaletteIdx = Math.max(RECENT_PALETTE_IDX, Math.min(maxPaletteIdx, rawPaletteIdx));
-
-    const category =
-      typeof parsed.category === 'string' && VALID_CATEGORIES.has(parsed.category as ItemCategory)
-        ? (parsed.category as ItemCategory)
-        : 'weapon';
-
-    const rarity =
-      typeof parsed.rarity === 'string' && VALID_RARITIES.has(parsed.rarity as ItemRarity)
-        ? (parsed.rarity as ItemRarity)
-        : 'rare';
-
-    const tool =
-      typeof parsed.tool === 'string' && VALID_TOOLS.has(parsed.tool as DrawTool)
-        ? (parsed.tool as DrawTool)
-        : 'pencil';
-
-    const activeColor =
-      typeof parsed.activeColor === 'string' && HEX_COLOR_RE.test(parsed.activeColor)
-        ? parsed.activeColor
-        : DEFAULT_ACTIVE_COLOR;
-
-    const recentColors =
-      storedRecent.length > 0 ? storedRecent : normalizeRecentColors(parsed.recentColors);
-
-    return {
-      version: 1,
-      pixels: normalizeDraftPixels(parsed.pixels),
-      name: typeof parsed.name === 'string' ? parsed.name.slice(0, 40) : '',
-      description: typeof parsed.description === 'string' ? parsed.description.slice(0, 220) : '',
-      category,
-      rarity,
-      enchanted: Boolean(parsed.enchanted),
-      tool,
-      selectedPaletteIdx,
-      activeColor,
-      recentColors,
-      mirrorMode: Boolean(parsed.mirrorMode),
-      showGrid: typeof parsed.showGrid === 'boolean' ? parsed.showGrid : true,
-      undoStack: normalizeHistoryStack(parsed.undoStack),
-      redoStack: normalizeHistoryStack(parsed.redoStack),
-      updatedAt:
-        typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
-          ? parsed.updatedAt
-          : 0,
-    };
+    return normalizeStudioEditorPrefs(JSON.parse(raw), storedRecent);
   } catch {
     return {
-      ...createDefaultStudioDraft(),
+      ...createDefaultStudioEditorPrefs(),
       recentColors: storedRecent,
     };
   }
 }
 
-export function saveStudioDraft(workspaceKey: string, draft: StudioDraft): boolean {
-  const storageKey = STUDIO_DRAFT_PREFIX + workspaceKey;
-  const recentColors = normalizeRecentColors(draft.recentColors);
-
-  const payload: StudioDraft = {
-    ...draft,
-    version: 1,
+export function saveStudioEditorPrefs(workspaceKey: string, prefs: StudioEditorPrefs): boolean {
+  const recentColors = normalizeRecentColors(prefs.recentColors);
+  const payload = normalizeStudioEditorPrefs({
+    ...prefs,
     recentColors,
-    undoStack: draft.undoStack.slice(-MAX_STORED_HISTORY),
-    redoStack: draft.redoStack.slice(-MAX_STORED_HISTORY),
-  };
-
+    version: 1,
+  });
   let saved = false;
   try {
-    localStorage.setItem(storageKey, JSON.stringify(payload));
+    localStorage.setItem(STUDIO_PREFS_PREFIX + workspaceKey, JSON.stringify(payload));
     saved = true;
   } catch {
-    // Fallback on quota errors: preserve the item design without undo/redo history
-    try {
-      const compactPayload: StudioDraft = {
-        ...payload,
-        undoStack: [],
-        redoStack: [],
-      };
-      localStorage.setItem(storageKey, JSON.stringify(compactPayload));
-      saved = true;
-    } catch {
-      return false;
-    }
+    return false;
   }
-
   if (saved && recentColors.length > 0) {
     saveRecentColors(workspaceKey, recentColors);
   }
   return saved;
 }
 
-export function clearStudioDraft(workspaceKey: string): void {
+function createEmptyItemHistory(): StudioItemHistory {
+  return {
+    undoStack: [],
+    redoStack: [],
+    updatedAt: 0,
+  };
+}
+
+function loadStudioHistoryMap(workspaceKey: string): Record<string, StudioItemHistory> {
   try {
-    localStorage.removeItem(STUDIO_DRAFT_PREFIX + workspaceKey);
+    const raw = localStorage.getItem(STUDIO_HISTORY_PREFIX + workspaceKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+
+    const out: Record<string, StudioItemHistory> = {};
+    for (const [itemId, rawEntry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!itemId.trim() || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        continue;
+      }
+      const entry = rawEntry as Partial<Record<keyof StudioItemHistory, unknown>>;
+      const undoStack = normalizeHistoryStack(entry.undoStack);
+      const redoStack = normalizeHistoryStack(entry.redoStack);
+      const updatedAt =
+        typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+          ? entry.updatedAt
+          : 0;
+      if (undoStack.length > 0 || redoStack.length > 0) {
+        out[itemId] = { undoStack, redoStack, updatedAt };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function pruneStudioHistoryMap(
+  map: Record<string, StudioItemHistory>
+): Record<string, StudioItemHistory> {
+  const entries = Object.entries(map);
+  if (entries.length <= MAX_STORED_HISTORY_ITEMS) return map;
+  entries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  const pruned: Record<string, StudioItemHistory> = {};
+  for (const [id, history] of entries.slice(0, MAX_STORED_HISTORY_ITEMS)) {
+    pruned[id] = history;
+  }
+  return pruned;
+}
+
+export function loadStudioItemHistory(workspaceKey: string, itemId: string): StudioItemHistory {
+  const cleanId = itemId.trim();
+  if (!cleanId) return createEmptyItemHistory();
+  const map = loadStudioHistoryMap(workspaceKey);
+  return map[cleanId] ?? createEmptyItemHistory();
+}
+
+export function saveStudioItemHistory(
+  workspaceKey: string,
+  itemId: string,
+  history: StudioItemHistory
+): boolean {
+  const cleanId = itemId.trim();
+  if (!cleanId) return false;
+
+  const storageKey = STUDIO_HISTORY_PREFIX + workspaceKey;
+  const normalized: StudioItemHistory = {
+    undoStack: normalizeHistoryStack(history.undoStack),
+    redoStack: normalizeHistoryStack(history.redoStack),
+    updatedAt:
+      typeof history.updatedAt === 'number' && Number.isFinite(history.updatedAt) && history.updatedAt > 0
+        ? history.updatedAt
+        : Date.now(),
+  };
+
+  const map = loadStudioHistoryMap(workspaceKey);
+  if (normalized.undoStack.length === 0 && normalized.redoStack.length === 0) {
+    delete map[cleanId];
+    try {
+      if (Object.keys(map).length === 0) {
+        localStorage.removeItem(storageKey);
+      } else {
+        localStorage.setItem(storageKey, JSON.stringify(map));
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  map[cleanId] = normalized;
+  const pruned = pruneStudioHistoryMap(map);
+
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(pruned));
+    return true;
+  } catch {
+    // Fallback on quota errors: keep only the active item's history
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({ [cleanId]: normalized }));
+      return true;
+    } catch {
+      try {
+        const compact: StudioItemHistory = {
+          undoStack: normalized.undoStack.slice(-5),
+          redoStack: normalized.redoStack.slice(-5),
+          updatedAt: normalized.updatedAt,
+        };
+        localStorage.setItem(storageKey, JSON.stringify({ [cleanId]: compact }));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+}
+
+export function clearStudioItemHistory(workspaceKey: string, itemId: string): void {
+  const cleanId = itemId.trim();
+  if (!cleanId) return;
+
+  const storageKey = STUDIO_HISTORY_PREFIX + workspaceKey;
+  try {
+    const map = loadStudioHistoryMap(workspaceKey);
+    if (!(cleanId in map)) return;
+    delete map[cleanId];
+    if (Object.keys(map).length === 0) {
+      localStorage.removeItem(storageKey);
+    } else {
+      localStorage.setItem(storageKey, JSON.stringify(map));
+    }
   } catch {
     // ignore storage errors
+  }
+}
+
+/**
+ * Idempotently migrates a legacy `craftforge_studio_draft_v1:<workspaceKey>` scratchpad.
+ * Synchronously removes the legacy key before returning so React StrictMode double-effects
+ * never duplicate items. Migrates tool prefs into `StudioEditorPrefs` and returns draftable
+ * item content + undo/redo stacks (or `null` if blank/missing).
+ */
+export function consumeLegacyStudioDraft(workspaceKey: string): LegacyMigratedDraft | null {
+  const legacyKey = LEGACY_STUDIO_DRAFT_PREFIX + workspaceKey;
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(legacyKey);
+    if (!raw) return null;
+    // Remove synchronously before parsing/returning to guarantee StrictMode idempotency
+    localStorage.removeItem(legacyKey);
+  } catch {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as LegacyStudioDraftRaw;
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    // Migrate tool prefs only if newer prefs haven't been saved yet
+    try {
+      if (!localStorage.getItem(STUDIO_PREFS_PREFIX + workspaceKey)) {
+        const migratedPrefs = normalizeStudioEditorPrefs(
+          {
+            tool: parsed.tool,
+            selectedPaletteIdx: parsed.selectedPaletteIdx,
+            activeColor: parsed.activeColor,
+            recentColors: parsed.recentColors,
+            mirrorMode: parsed.mirrorMode,
+            showGrid: parsed.showGrid,
+            updatedAt: parsed.updatedAt,
+          },
+          loadRecentColors(workspaceKey)
+        );
+        saveStudioEditorPrefs(workspaceKey, migratedPrefs);
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    const pixels = normalizeDraftPixels(parsed.pixels);
+    const name = typeof parsed.name === 'string' ? parsed.name.slice(0, 40) : '';
+    const description =
+      typeof parsed.description === 'string' ? parsed.description.slice(0, 220) : '';
+    const category =
+      typeof parsed.category === 'string' && VALID_CATEGORIES.has(parsed.category as ItemCategory)
+        ? (parsed.category as ItemCategory)
+        : DEFAULT_ITEM_CATEGORY;
+    const rarity =
+      typeof parsed.rarity === 'string' && VALID_RARITIES.has(parsed.rarity as ItemRarity)
+        ? (parsed.rarity as ItemRarity)
+        : DEFAULT_ITEM_RARITY;
+    const enchanted = Boolean(parsed.enchanted);
+
+    if (!hasDraftableItemContent({ pixels, name, description, enchanted })) {
+      return null;
+    }
+
+    const undoStack = normalizeHistoryStack(parsed.undoStack);
+    const redoStack = normalizeHistoryStack(parsed.redoStack);
+    const updatedAt =
+      typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) && parsed.updatedAt > 0
+        ? parsed.updatedAt
+        : Date.now();
+
+    return {
+      input: {
+        name,
+        description,
+        category,
+        rarity,
+        enchanted,
+        pixels,
+      },
+      undoStack,
+      redoStack,
+      updatedAt,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -301,6 +500,7 @@ export function createDefaultWorkspaceScreenState(): WorkspaceScreenState {
   return {
     version: 1,
     activeTab: 'studio',
+    activeStudioItemId: null,
     inboxSelectedItemId: null,
     chestFilter: 'all',
     chestSort: 'newest',
@@ -340,6 +540,11 @@ export function loadWorkspaceScreenState(workspaceKey: string): WorkspaceScreenS
       typeof parsed.activeTab === 'string' && VALID_TABS.has(parsed.activeTab as ActiveTab)
         ? (parsed.activeTab as ActiveTab)
         : 'studio';
+
+    const activeStudioItemId =
+      typeof parsed.activeStudioItemId === 'string' && parsed.activeStudioItemId.trim()
+        ? parsed.activeStudioItemId.trim()
+        : null;
 
     const inboxFilter =
       typeof parsed.inboxFilter === 'string' &&
@@ -382,6 +587,7 @@ export function loadWorkspaceScreenState(workspaceKey: string): WorkspaceScreenS
     return {
       version: 1,
       activeTab,
+      activeStudioItemId,
       ...(inboxFilter ? { inboxFilter } : {}),
       inboxSelectedItemId,
       chestFilter,
@@ -399,9 +605,14 @@ export function loadWorkspaceScreenState(workspaceKey: string): WorkspaceScreenS
 
 export function saveWorkspaceScreenState(workspaceKey: string, state: WorkspaceScreenState): void {
   try {
+    const activeStudioItemId =
+      typeof state.activeStudioItemId === 'string' && state.activeStudioItemId.trim()
+        ? state.activeStudioItemId.trim()
+        : null;
     const payload: WorkspaceScreenState = {
       ...state,
       version: 1,
+      activeStudioItemId,
       voteDrafts: pruneVoteDrafts(state.voteDrafts),
     };
     localStorage.setItem(SCREEN_STATE_PREFIX + workspaceKey, JSON.stringify(payload));

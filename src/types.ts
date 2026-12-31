@@ -115,14 +115,20 @@ export interface PixelCanvasEditorState {
   redoStack: string[][];
 }
 
-export interface StudioDraft extends PixelCanvasEditorState {
+export interface StudioEditorPrefs {
   version: 1;
-  pixels: string[];
-  name: string;
-  description: string;
-  category: ItemCategory;
-  rarity: ItemRarity;
-  enchanted: boolean;
+  tool: DrawTool;
+  selectedPaletteIdx: number;
+  activeColor: string;
+  recentColors: string[];
+  mirrorMode: boolean;
+  showGrid: boolean;
+  updatedAt: number;
+}
+
+export interface StudioItemHistory {
+  undoStack: string[][];
+  redoStack: string[][];
   updatedAt: number;
 }
 
@@ -135,6 +141,7 @@ export interface VoteDraft {
 export interface WorkspaceScreenState {
   version: 1;
   activeTab: ActiveTab;
+  activeStudioItemId: string | null;
   inboxFilter?: InboxQueueFilter;
   inboxSelectedItemId: string | null;
   chestFilter: ChestFilterMode;

@@ -5,19 +5,31 @@ import {
   ItemCategory,
   ItemRarity,
   PixelCanvasEditorState,
+  PlayerId,
   PlayerProfile,
-  StudioDraft,
+  StudioEditorPrefs,
+  StudioItemHistory,
 } from '../types';
 import { ITEM_TEMPLATES, ItemTemplate } from '../assets/templates';
 import { renderPixelsToDataUrl } from '../assets/textures';
 import {
+  clearStudioItemHistory,
   createBlankPixels,
-  hasStudioDraftContent,
-  loadStudioDraft,
+  createDefaultStudioEditorPrefs,
+  loadStudioEditorPrefs,
+  loadStudioItemHistory,
   normalizeDraftPixels,
   saveRecentColors,
-  saveStudioDraft,
+  saveStudioEditorPrefs,
+  saveStudioItemHistory,
 } from '../store/draftStore';
+import {
+  DEFAULT_ITEM_CATEGORY,
+  DEFAULT_ITEM_RARITY,
+  getItemDisplayName,
+  hasDraftableItemContent,
+  validateItemForPublish,
+} from '../store/itemStore';
 import { playSound } from '../utils/sounds';
 import { TEMPLATE_TINT_SWATCHES, formatTintedTemplateName } from '../utils/templateTint';
 import PixelCanvas from './PixelCanvas';
@@ -28,15 +40,20 @@ export interface ItemStudioProps {
   workspaceKey: string;
   currentPlayer: PlayerProfile;
   otherPlayers: PlayerProfile[];
-  onSendItem: (draft: CraftItemInput, options?: { publish?: boolean }) => void;
-  onDraftStatusChange?: (hasDraft: boolean) => void;
-  editingItem?: CraftItem | null;
-  onUpdateItem?: (
-    itemId: string,
+  activeItem: CraftItem | null;
+  unpublishedCount: number;
+  onAutoSaveItem: (
+    itemId: string | null,
     draft: CraftItemInput,
-    options?: { publish?: boolean }
-  ) => void;
-  onCancelEdit?: () => void;
+    meta: { creatorId: PlayerId; expectedWorkspaceKey: string }
+  ) => string | null;
+  onPublishItem: (
+    itemId: string | null,
+    draft: CraftItemInput
+  ) => { ok: boolean; error?: string };
+  onDeleteItem: (itemId: string) => void;
+  onStartNewItem: () => void;
+  onOpenUnpublishedList?: () => void;
 }
 
 const CATEGORIES: { id: ItemCategory; icon: string; label: string }[] = [
@@ -132,25 +149,19 @@ const RANDOM_NAMES: Record<ItemCategory, string[]> = {
 
 const AUTO_SAVE_DEBOUNCE_MS = 250;
 
-function isSameEditorState(a: PixelCanvasEditorState, b: PixelCanvasEditorState): boolean {
-  if (
-    a.tool !== b.tool ||
-    a.selectedPaletteIdx !== b.selectedPaletteIdx ||
-    a.activeColor !== b.activeColor ||
-    a.mirrorMode !== b.mirrorMode ||
-    a.showGrid !== b.showGrid
-  ) {
+type ToolPrefs = Pick<
+  PixelCanvasEditorState,
+  'tool' | 'selectedPaletteIdx' | 'activeColor' | 'recentColors' | 'mirrorMode' | 'showGrid'
+>;
+
+interface StudioPublishedToastState {
+  itemName: string;
+  previewUrl: string;
+}
+
+function isSameHistory(a: PixelCanvasEditorState, b: PixelCanvasEditorState): boolean {
+  if (a.undoStack.length !== b.undoStack.length || a.redoStack.length !== b.redoStack.length) {
     return false;
-  }
-  if (
-    a.recentColors.length !== b.recentColors.length ||
-    a.undoStack.length !== b.undoStack.length ||
-    a.redoStack.length !== b.redoStack.length
-  ) {
-    return false;
-  }
-  for (let i = 0; i < a.recentColors.length; i++) {
-    if (a.recentColors[i] !== b.recentColors[i]) return false;
   }
   for (let i = 0; i < a.undoStack.length; i++) {
     if (a.undoStack[i] !== b.undoStack[i]) return false;
@@ -161,120 +172,232 @@ function isSameEditorState(a: PixelCanvasEditorState, b: PixelCanvasEditorState)
   return true;
 }
 
-type ToolPrefs = Pick<
-  PixelCanvasEditorState,
-  'tool' | 'selectedPaletteIdx' | 'activeColor' | 'recentColors' | 'mirrorMode' | 'showGrid'
->;
-
-type StudioToastMode =
-  | 'draft_created'
-  | 'published_new'
-  | 'draft_updated'
-  | 'published_existing';
-
-interface StudioToastState {
-  itemName: string;
-  previewUrl: string;
-  mode: StudioToastMode;
-}
-
 export const ItemStudio: React.FC<ItemStudioProps> = ({
   workspaceKey,
   currentPlayer,
-  onSendItem,
-  onDraftStatusChange,
-  editingItem = null,
-  onUpdateItem,
-  onCancelEdit,
+  activeItem,
+  unpublishedCount,
+  onAutoSaveItem,
+  onPublishItem,
+  onDeleteItem,
+  onStartNewItem,
+  onOpenUnpublishedList,
 }) => {
-  const [initialDraft] = useState<StudioDraft>(() => loadStudioDraft(workspaceKey));
-  const isEditing = Boolean(editingItem);
-  const editingItemId = editingItem?.id ?? null;
+  const [initialPrefs] = useState<StudioEditorPrefs>(() => loadStudioEditorPrefs(workspaceKey));
+  const [initialHistory] = useState<StudioItemHistory>(() =>
+    activeItem
+      ? loadStudioItemHistory(workspaceKey, activeItem.id)
+      : { undoStack: [], redoStack: [], updatedAt: 0 }
+  );
 
-  const [pixels, setPixels] = useState<string[]>(() =>
-    editingItem ? normalizeDraftPixels(editingItem.pixels) : initialDraft.pixels
+  const activeItemId = activeItem?.id ?? null;
+
+  const initialPixels = useMemo(
+    () => (activeItem ? normalizeDraftPixels(activeItem.pixels) : createBlankPixels()),
+    // Initial snapshot only for mount defaults
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
   );
-  const [name, setName] = useState<string>(() =>
-    editingItem ? editingItem.name : initialDraft.name
-  );
+
+  const [pixels, setPixels] = useState<string[]>(() => initialPixels);
+  const [name, setName] = useState<string>(() => (activeItem ? activeItem.name : ''));
   const [description, setDescription] = useState<string>(() =>
-    editingItem ? editingItem.description : initialDraft.description
+    activeItem ? activeItem.description : ''
   );
   const [category, setCategory] = useState<ItemCategory>(() =>
-    editingItem ? editingItem.category : initialDraft.category
+    activeItem ? activeItem.category : DEFAULT_ITEM_CATEGORY
   );
   const [rarity, setRarity] = useState<ItemRarity>(() =>
-    editingItem ? editingItem.rarity : initialDraft.rarity
+    activeItem ? activeItem.rarity : DEFAULT_ITEM_RARITY
   );
   const [enchanted, setEnchanted] = useState<boolean>(() =>
-    editingItem ? Boolean(editingItem.enchanted) : initialDraft.enchanted
+    activeItem ? Boolean(activeItem.enchanted) : false
   );
-  const [historyResetToken, setHistoryResetToken] = useState<number>(0);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>(() =>
-    hasStudioDraftContent(initialDraft) ? 'saved' : 'idle'
+    activeItem ? 'saved' : 'idle'
   );
-  const [confirmReset, setConfirmReset] = useState<boolean>(false);
   const [showPublishConfirm, setShowPublishConfirm] = useState<boolean>(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [sentToast, setSentToast] = useState<StudioToastState | null>(null);
+  const [publishedToast, setPublishedToast] = useState<StudioPublishedToastState | null>(null);
 
   const [canvasKey, setCanvasKey] = useState<string>(() =>
-    editingItem ? `edit:${editingItem.id}:0` : 'draft:0'
+    activeItem ? `item:${activeItem.id}:0` : 'new:0'
   );
   const [canvasInitialEditorState, setCanvasInitialEditorState] =
     useState<PixelCanvasEditorState>(() => ({
-      tool: initialDraft.tool,
-      selectedPaletteIdx: initialDraft.selectedPaletteIdx,
-      activeColor: initialDraft.activeColor,
-      recentColors: initialDraft.recentColors,
-      mirrorMode: initialDraft.mirrorMode,
-      showGrid: initialDraft.showGrid,
-      undoStack: editingItem ? [] : initialDraft.undoStack,
-      redoStack: editingItem ? [] : initialDraft.redoStack,
+      tool: initialPrefs.tool,
+      selectedPaletteIdx: initialPrefs.selectedPaletteIdx,
+      activeColor: initialPrefs.activeColor,
+      recentColors: initialPrefs.recentColors,
+      mirrorMode: initialPrefs.mirrorMode,
+      showGrid: initialPrefs.showGrid,
+      undoStack: initialHistory.undoStack,
+      redoStack: initialHistory.redoStack,
     }));
 
   const workspaceKeyRef = useRef<string>(workspaceKey);
   workspaceKeyRef.current = workspaceKey;
-  const isEditingRef = useRef<boolean>(isEditing);
-  const editingItemRef = useRef<CraftItem | null>(editingItem);
-  editingItemRef.current = editingItem;
-  const prevEditingIdRef = useRef<string | null>(editingItemId);
-  const currentNameRef = useRef<string>(name);
-  currentNameRef.current = name;
+  const currentPlayerIdRef = useRef<PlayerId>(currentPlayer.id);
+  currentPlayerIdRef.current = currentPlayer.id;
+  const onAutoSaveItemRef = useRef(onAutoSaveItem);
+  onAutoSaveItemRef.current = onAutoSaveItem;
+
+  const activeItemRef = useRef<CraftItem | null>(activeItem);
+  activeItemRef.current = activeItem;
+  const activeItemIdRef = useRef<string | null>(activeItemId);
+  const prevActiveItemIdRef = useRef<string | null>(activeItemId);
+
+  const latestInputRef = useRef<CraftItemInput>({
+    name: activeItem ? activeItem.name : '',
+    description: activeItem ? activeItem.description : '',
+    category: activeItem ? activeItem.category : DEFAULT_ITEM_CATEGORY,
+    rarity: activeItem ? activeItem.rarity : DEFAULT_ITEM_RARITY,
+    enchanted: activeItem ? Boolean(activeItem.enchanted) : false,
+    pixels: initialPixels,
+  });
 
   const toolPrefsRef = useRef<ToolPrefs>({
-    tool: initialDraft.tool,
-    selectedPaletteIdx: initialDraft.selectedPaletteIdx,
-    activeColor: initialDraft.activeColor,
-    recentColors: initialDraft.recentColors,
-    mirrorMode: initialDraft.mirrorMode,
-    showGrid: initialDraft.showGrid,
+    tool: initialPrefs.tool,
+    selectedPaletteIdx: initialPrefs.selectedPaletteIdx,
+    activeColor: initialPrefs.activeColor,
+    recentColors: initialPrefs.recentColors,
+    mirrorMode: initialPrefs.mirrorMode,
+    showGrid: initialPrefs.showGrid,
   });
   const editorStateRef = useRef<PixelCanvasEditorState>(canvasInitialEditorState);
-  const latestDraftRef = useRef<StudioDraft>(initialDraft);
+
   const dirtyRef = useRef<boolean>(false);
   const debounceTimerRef = useRef<number | null>(null);
   const isMountedRef = useRef<boolean>(true);
   const canvasSessionCounterRef = useRef<number>(0);
   const cancelPublishBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelDeleteBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastAutoTemplateNameRef = useRef<string | null>(null);
+
+  const resetToBlankCanvas = useCallback((preservePrefs = true) => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    dirtyRef.current = false;
+    activeItemIdRef.current = null;
+    prevActiveItemIdRef.current = null;
+
+    const blankPixels = createBlankPixels();
+    latestInputRef.current = {
+      name: '',
+      description: '',
+      category: DEFAULT_ITEM_CATEGORY,
+      rarity: DEFAULT_ITEM_RARITY,
+      enchanted: false,
+      pixels: blankPixels,
+    };
+    lastAutoTemplateNameRef.current = null;
+
+    const prefs: ToolPrefs = preservePrefs
+      ? toolPrefsRef.current
+      : (() => {
+          const def = createDefaultStudioEditorPrefs();
+          return {
+            tool: def.tool,
+            selectedPaletteIdx: def.selectedPaletteIdx,
+            activeColor: def.activeColor,
+            recentColors: toolPrefsRef.current.recentColors,
+            mirrorMode: def.mirrorMode,
+            showGrid: def.showGrid,
+          };
+        })();
+
+    const nextEditorState: PixelCanvasEditorState = {
+      ...prefs,
+      undoStack: [],
+      redoStack: [],
+    };
+    editorStateRef.current = nextEditorState;
+    canvasSessionCounterRef.current += 1;
+
+    setPixels(blankPixels);
+    setName('');
+    setDescription('');
+    setCategory(DEFAULT_ITEM_CATEGORY);
+    setRarity(DEFAULT_ITEM_RARITY);
+    setEnchanted(false);
+    setSaveStatus('idle');
+    setErrorMsg(null);
+    setShowPublishConfirm(false);
+    setShowDeleteConfirm(false);
+    setCanvasInitialEditorState(nextEditorState);
+    setCanvasKey(`new:${canvasSessionCounterRef.current}`);
+  }, []);
+
+  const performAutoSave = useCallback(() => {
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+
+    const snapshot: CraftItemInput = {
+      name: latestInputRef.current.name.slice(0, 40),
+      description: latestInputRef.current.description.slice(0, 220),
+      category: latestInputRef.current.category,
+      rarity: latestInputRef.current.rarity,
+      enchanted: Boolean(latestInputRef.current.enchanted),
+      pixels: latestInputRef.current.pixels.slice(),
+    };
+
+    const currentId = activeItemIdRef.current;
+
+    // Never create a phantom blank item if user undid/cleared before first autosave fired
+    if (currentId === null && !hasDraftableItemContent(snapshot)) {
+      if (isMountedRef.current) {
+        setSaveStatus('idle');
+      }
+      return;
+    }
+
+    const savedId = onAutoSaveItemRef.current(currentId, snapshot, {
+      creatorId: currentPlayerIdRef.current,
+      expectedWorkspaceKey: workspaceKeyRef.current,
+    });
+
+    if (savedId) {
+      if (currentId === null) {
+        // Seamless null -> createdId transition: keep PixelCanvas mounted & preserve stroke #1 undo
+        activeItemIdRef.current = savedId;
+        prevActiveItemIdRef.current = savedId;
+        saveStudioItemHistory(workspaceKeyRef.current, savedId, {
+          undoStack: editorStateRef.current.undoStack,
+          redoStack: editorStateRef.current.redoStack,
+          updatedAt: Date.now(),
+        });
+      }
+      if (isMountedRef.current) {
+        setSaveStatus('saved');
+      }
+    } else if (isMountedRef.current) {
+      setSaveStatus(activeItemIdRef.current !== null ? 'saved' : 'idle');
+    }
+  }, []);
 
   const flushAutoSave = useCallback(() => {
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    if (isEditingRef.current || !dirtyRef.current) return;
-    dirtyRef.current = false;
-    saveStudioDraft(workspaceKeyRef.current, {
-      ...latestDraftRef.current,
-      updatedAt: Date.now(),
-    });
-  }, []);
+    performAutoSave();
+  }, [performAutoSave]);
 
-  const scheduleAutoSave = useCallback((nextDraft: StudioDraft) => {
-    if (isEditingRef.current) return;
-    latestDraftRef.current = nextDraft;
+  const scheduleAutoSave = useCallback(() => {
+    // Strict content gate on initial auto-creation (category/rarity clicks alone never create blank drafts)
+    if (activeItemIdRef.current === null && !hasDraftableItemContent(latestInputRef.current)) {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      setSaveStatus('idle');
+      return;
+    }
+
     dirtyRef.current = true;
     setSaveStatus('saving');
     if (debounceTimerRef.current !== null) {
@@ -282,109 +405,69 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
     }
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null;
-      if (isEditingRef.current || !dirtyRef.current) return;
-      dirtyRef.current = false;
-      const toSave: StudioDraft = {
-        ...latestDraftRef.current,
-        updatedAt: Date.now(),
-      };
-      latestDraftRef.current = toSave;
-      saveStudioDraft(workspaceKeyRef.current, toSave);
-      if (isMountedRef.current) {
-        setSaveStatus(hasStudioDraftContent(toSave) ? 'saved' : 'idle');
-      }
+      performAutoSave();
     }, AUTO_SAVE_DEBOUNCE_MS);
-  }, []);
+  }, [performAutoSave]);
 
-  const patchDraftAndSchedule = useCallback(
-    (patch: Partial<StudioDraft>) => {
-      if (isEditingRef.current) return;
-      const next: StudioDraft = {
-        ...latestDraftRef.current,
-        ...patch,
-        updatedAt: Date.now(),
-      };
-      scheduleAutoSave(next);
-    },
-    [scheduleAutoSave]
-  );
-
-  // Synchronize studio state cleanly when entering, switching, or exiting edit mode
+  // Synchronize studio when activeItem changes externally (reopening another item, or remote publish/delete)
   useLayoutEffect(() => {
-    const prevId = prevEditingIdRef.current;
-    if (prevId === editingItemId) return;
+    const prevId = prevActiveItemIdRef.current;
+    if (prevId === activeItemId) return;
 
-    const targetItem = editingItemRef.current;
+    const targetItem = activeItemRef.current;
 
-    if (editingItemId !== null && targetItem) {
-      if (prevId === null) {
-        // Flush any pending new-item draft changes before pausing auto-save
+    if (activeItemId !== null && targetItem) {
+      if (prevId !== null && dirtyRef.current) {
         flushAutoSave();
       }
-      isEditingRef.current = true;
-      prevEditingIdRef.current = editingItemId;
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      activeItemIdRef.current = activeItemId;
+      prevActiveItemIdRef.current = activeItemId;
 
+      const loadedPixels = normalizeDraftPixels(targetItem.pixels);
+      const loadedHistory = loadStudioItemHistory(workspaceKeyRef.current, activeItemId);
       const nextEditorState: PixelCanvasEditorState = {
         ...toolPrefsRef.current,
-        undoStack: [],
-        redoStack: [],
+        undoStack: loadedHistory.undoStack,
+        redoStack: loadedHistory.redoStack,
       };
       editorStateRef.current = nextEditorState;
+      latestInputRef.current = {
+        name: targetItem.name,
+        description: targetItem.description,
+        category: targetItem.category,
+        rarity: targetItem.rarity,
+        enchanted: Boolean(targetItem.enchanted),
+        pixels: loadedPixels,
+      };
       lastAutoTemplateNameRef.current = null;
       canvasSessionCounterRef.current += 1;
 
-      setPixels(normalizeDraftPixels(targetItem.pixels));
+      setPixels(loadedPixels);
       setName(targetItem.name);
       setDescription(targetItem.description);
       setCategory(targetItem.category);
       setRarity(targetItem.rarity);
       setEnchanted(Boolean(targetItem.enchanted));
-      setCanvasInitialEditorState(nextEditorState);
-      setCanvasKey(`edit:${editingItemId}:${canvasSessionCounterRef.current}`);
+      setSaveStatus('saved');
       setErrorMsg(null);
-      setConfirmReset(false);
       setShowPublishConfirm(false);
+      setShowDeleteConfirm(false);
+      setCanvasInitialEditorState(nextEditorState);
+      setCanvasKey(`item:${activeItemId}:${canvasSessionCounterRef.current}`);
       return;
     }
 
-    // Exiting edit mode: resume auto-save and restore the untouched new-item studio draft
-    isEditingRef.current = false;
-    prevEditingIdRef.current = null;
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    dirtyRef.current = false;
+    // Active item was cleared externally (e.g., published/deleted on another device or from another tab)
+    // Reset cleanly without flushing stale edits from the now-unavailable item
+    resetToBlankCanvas(true);
+  }, [activeItemId, flushAutoSave, resetToBlankCanvas]);
 
-    const restored = loadStudioDraft(workspaceKeyRef.current);
-    const nextEditorState: PixelCanvasEditorState = {
-      ...toolPrefsRef.current,
-      undoStack: restored.undoStack,
-      redoStack: restored.redoStack,
-    };
-    editorStateRef.current = nextEditorState;
-    latestDraftRef.current = {
-      ...restored,
-      ...toolPrefsRef.current,
-    };
-    lastAutoTemplateNameRef.current = null;
-    canvasSessionCounterRef.current += 1;
-
-    setPixels(restored.pixels);
-    setName(restored.name);
-    setDescription(restored.description);
-    setCategory(restored.category);
-    setRarity(restored.rarity);
-    setEnchanted(restored.enchanted);
-    setSaveStatus(hasStudioDraftContent(restored) ? 'saved' : 'idle');
-    setCanvasInitialEditorState(nextEditorState);
-    setCanvasKey(`draft:${canvasSessionCounterRef.current}`);
-    setErrorMsg(null);
-    setConfirmReset(false);
-    setShowPublishConfirm(false);
-  }, [editingItemId, flushAutoSave]);
-
-  // Flush pending draft synchronously on tab switch/unmount, refresh, hide, or close
+  // Synchronous flush on tab switch/unmount, refresh, hide, or close
   useEffect(() => {
     isMountedRef.current = true;
     const handleFlush = () => flushAutoSave();
@@ -406,16 +489,10 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
   }, [flushAutoSave]);
 
   useEffect(() => {
-    if (!sentToast) return;
-    const timer = window.setTimeout(() => setSentToast(null), 4500);
+    if (!publishedToast) return;
+    const timer = window.setTimeout(() => setPublishedToast(null), 4500);
     return () => window.clearTimeout(timer);
-  }, [sentToast]);
-
-  useEffect(() => {
-    if (!confirmReset) return;
-    const timer = window.setTimeout(() => setConfirmReset(false), 3500);
-    return () => window.clearTimeout(timer);
-  }, [confirmReset]);
+  }, [publishedToast]);
 
   useEffect(() => {
     if (!showPublishConfirm) return;
@@ -430,30 +507,41 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [showPublishConfirm]);
 
+  useEffect(() => {
+    if (!showDeleteConfirm) return;
+    cancelDeleteBtnRef.current?.focus();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowDeleteConfirm(false);
+        playSound('click');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [showDeleteConfirm]);
+
   const previewDataUrl = useMemo(() => renderPixelsToDataUrl(pixels, 4), [pixels]);
   const hasPixels = useMemo(() => pixels.some((p) => p !== ''), [pixels]);
-  const hasDraftContent = useMemo(
-    () =>
-      isEditing
-        ? hasStudioDraftContent(latestDraftRef.current)
-        : hasStudioDraftContent({ pixels, name, description, enchanted }),
-    [isEditing, pixels, name, description, enchanted]
-  );
-
-  useEffect(() => {
-    onDraftStatusChange?.(hasDraftContent);
-  }, [hasDraftContent, onDraftStatusChange]);
 
   const activeRarity = RARITIES.find((r) => r.id === rarity) || RARITIES[0];
   const activeCategory = CATEGORIES.find((c) => c.id === category) || CATEGORIES[0];
+  const currentDisplayName = getItemDisplayName({ name });
 
-  const handleEditorStateChange = useCallback(
-    (next: PixelCanvasEditorState) => {
-      const prevRecent = toolPrefsRef.current.recentColors;
-      const recentChanged =
-        prevRecent.length !== next.recentColors.length ||
-        prevRecent.some((c, i) => c !== next.recentColors[i]);
-      toolPrefsRef.current = {
+  const handleEditorStateChange = useCallback((next: PixelCanvasEditorState) => {
+    const prevPrefs = toolPrefsRef.current;
+    const recentChanged =
+      prevPrefs.recentColors.length !== next.recentColors.length ||
+      prevPrefs.recentColors.some((c, i) => c !== next.recentColors[i]);
+    const prefsChanged =
+      prevPrefs.tool !== next.tool ||
+      prevPrefs.selectedPaletteIdx !== next.selectedPaletteIdx ||
+      prevPrefs.activeColor !== next.activeColor ||
+      recentChanged ||
+      prevPrefs.mirrorMode !== next.mirrorMode ||
+      prevPrefs.showGrid !== next.showGrid;
+
+    if (prefsChanged) {
+      const nextPrefs: ToolPrefs = {
         tool: next.tool,
         selectedPaletteIdx: next.selectedPaletteIdx,
         activeColor: next.activeColor,
@@ -461,17 +549,29 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
         mirrorMode: next.mirrorMode,
         showGrid: next.showGrid,
       };
+      toolPrefsRef.current = nextPrefs;
       if (recentChanged) {
         saveRecentColors(workspaceKeyRef.current, next.recentColors);
       }
-      if (isSameEditorState(editorStateRef.current, next)) return;
-      editorStateRef.current = next;
-      if (!isEditingRef.current) {
-        patchDraftAndSchedule(next);
-      }
-    },
-    [patchDraftAndSchedule]
-  );
+      saveStudioEditorPrefs(workspaceKeyRef.current, {
+        version: 1,
+        ...nextPrefs,
+        updatedAt: Date.now(),
+      });
+    }
+
+    const prevEditor = editorStateRef.current;
+    const historyChanged = !isSameHistory(prevEditor, next);
+    editorStateRef.current = next;
+
+    if (historyChanged && activeItemIdRef.current !== null) {
+      saveStudioItemHistory(workspaceKeyRef.current, activeItemIdRef.current, {
+        undoStack: next.undoStack,
+        redoStack: next.redoStack,
+        updatedAt: Date.now(),
+      });
+    }
+  }, []);
 
   const knownAutoTemplateNames = useMemo(() => {
     const names = new Set<string>();
@@ -498,270 +598,156 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
     [knownAutoTemplateNames]
   );
 
+  const handlePixelsChange = useCallback(
+    (next: string[]) => {
+      latestInputRef.current = {
+        ...latestInputRef.current,
+        pixels: next,
+      };
+      setPixels(next);
+      setErrorMsg((prev) => (prev ? null : prev));
+      scheduleAutoSave();
+    },
+    [scheduleAutoSave]
+  );
+
   const handleTemplateSelect = useCallback(
     (template: ItemTemplate) => {
-      const currentName = currentNameRef.current.trim();
+      const currentName = latestInputRef.current.name.trim();
       if (template.id === 'blank') {
         const shouldClearName = currentName !== '' && isAutoGeneratedTemplateName(currentName);
         if (shouldClearName) {
+          latestInputRef.current = {
+            ...latestInputRef.current,
+            name: '',
+          };
           setName('');
           lastAutoTemplateNameRef.current = null;
-          patchDraftAndSchedule({ name: '' });
+          scheduleAutoSave();
         }
         setErrorMsg(null);
         return;
       }
       const shouldSetName = !currentName || isAutoGeneratedTemplateName(currentName);
+      latestInputRef.current = {
+        ...latestInputRef.current,
+        category: template.category,
+        ...(shouldSetName ? { name: template.name } : {}),
+      };
       setCategory(template.category);
       if (shouldSetName) {
         setName(template.name);
         lastAutoTemplateNameRef.current = template.name;
       }
       setErrorMsg(null);
-      patchDraftAndSchedule({
-        category: template.category,
-        ...(shouldSetName ? { name: template.name } : {}),
-      });
+      scheduleAutoSave();
     },
-    [isAutoGeneratedTemplateName, patchDraftAndSchedule]
+    [isAutoGeneratedTemplateName, scheduleAutoSave]
   );
 
   const handleRandomName = useCallback(() => {
-    const pool = RANDOM_NAMES[category] || RANDOM_NAMES.weapon;
-    const candidates = pool.filter((n) => n !== name);
-    const pick =
-      candidates[Math.floor(Math.random() * candidates.length)] || pool[0];
+    const pool = RANDOM_NAMES[latestInputRef.current.category] || RANDOM_NAMES.weapon;
+    const currentName = latestInputRef.current.name;
+    const candidates = pool.filter((n) => n !== currentName);
+    const pick = candidates[Math.floor(Math.random() * candidates.length)] || pool[0];
+    latestInputRef.current = {
+      ...latestInputRef.current,
+      name: pick,
+    };
     setName(pick);
     setErrorMsg(null);
-    patchDraftAndSchedule({ name: pick });
+    scheduleAutoSave();
     playSound('click');
-  }, [category, name, patchDraftAndSchedule]);
+  }, [scheduleAutoSave]);
 
-  const handleResetDraft = useCallback(() => {
-    if (isEditingRef.current) {
-      const targetItem = editingItemRef.current;
-      if (!targetItem) return;
-      if (!confirmReset) {
-        setConfirmReset(true);
-        playSound('click');
-        return;
-      }
-      setPixels(normalizeDraftPixels(targetItem.pixels));
-      setName(targetItem.name);
-      setDescription(targetItem.description);
-      setCategory(targetItem.category);
-      setRarity(targetItem.rarity);
-      setEnchanted(Boolean(targetItem.enchanted));
-      lastAutoTemplateNameRef.current = null;
-      setErrorMsg(null);
-      setConfirmReset(false);
-      setHistoryResetToken((t) => t + 1);
-      playSound('erase');
-      return;
-    }
-
-    if (!confirmReset) {
-      setConfirmReset(true);
+  const handleRequestPublish = useCallback(() => {
+    const check = validateItemForPublish(latestInputRef.current);
+    if (!check.valid) {
+      setErrorMsg(check.error || 'Draw pixel art and give your item a name before publishing.');
       playSound('click');
       return;
     }
+    setErrorMsg(null);
+    setShowDeleteConfirm(false);
+    setShowPublishConfirm(true);
+    playSound('click');
+  }, []);
 
+  const handleFormSubmit = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      handleRequestPublish();
+    },
+    [handleRequestPublish]
+  );
+
+  const handleConfirmPublish = useCallback(() => {
+    // 1. Synchronously cancel debounce timer and clear dirty flag
     if (debounceTimerRef.current !== null) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
     dirtyRef.current = false;
 
-    const blankPixels = createBlankPixels();
-    const clearedEditor: PixelCanvasEditorState = {
-      ...toolPrefsRef.current,
-      undoStack: [],
-      redoStack: [],
+    // 2. Read activeItemIdRef.current (never stale closure)
+    const currentId = activeItemIdRef.current;
+    const snapshot: CraftItemInput = {
+      name: latestInputRef.current.name,
+      description: latestInputRef.current.description,
+      category: latestInputRef.current.category,
+      rarity: latestInputRef.current.rarity,
+      enchanted: Boolean(latestInputRef.current.enchanted),
+      pixels: latestInputRef.current.pixels.slice(),
     };
-    editorStateRef.current = clearedEditor;
 
-    const cleanDraft: StudioDraft = {
-      version: 1,
-      pixels: blankPixels,
-      name: '',
-      description: '',
-      category: 'weapon',
-      rarity: 'rare',
-      enchanted: false,
-      ...clearedEditor,
-      updatedAt: Date.now(),
-    };
-    latestDraftRef.current = cleanDraft;
-    saveStudioDraft(workspaceKeyRef.current, cleanDraft);
+    // 3. Publish through App -> publishItemInRealm
+    const res = onPublishItem(currentId, snapshot);
 
-    setPixels(blankPixels);
-    setName('');
-    lastAutoTemplateNameRef.current = null;
-    setDescription('');
-    setCategory('weapon');
-    setRarity('rare');
-    setEnchanted(false);
-    setErrorMsg(null);
-    setConfirmReset(false);
-    setSaveStatus('idle');
-    setHistoryResetToken((t) => t + 1);
-    playSound('erase');
-  }, [confirmReset]);
-
-  const validateAndBuildDraft = useCallback((): {
-    payload: CraftItemInput;
-    previewUrl: string;
-  } | null => {
-    const trimmedName = name.trim();
-    const trimmedDesc = description.trim();
-
-    if (!hasPixels) {
-      setErrorMsg('Draw something on the 16×16 canvas (or pick a template) first!');
-      playSound('click');
-      return null;
-    }
-    if (!trimmedName) {
-      setErrorMsg('Give your item a cool name (or tap the 🎲 dice button)!');
-      playSound('click');
-      return null;
-    }
-
-    const finalDescription =
-      trimmedDesc ||
-      `A custom ${activeRarity.label.toLowerCase()} ${activeCategory.label.toLowerCase()} crafted by ${currentPlayer.name}!`;
-
-    return {
-      payload: {
-        name: trimmedName,
-        description: finalDescription,
-        category,
-        rarity,
-        enchanted,
-        pixels: pixels.slice(),
-      },
-      previewUrl: renderPixelsToDataUrl(pixels, 4),
-    };
-  }, [
-    activeCategory.label,
-    activeRarity.label,
-    category,
-    currentPlayer.name,
-    description,
-    enchanted,
-    hasPixels,
-    name,
-    pixels,
-    rarity,
-  ]);
-
-  const commitItem = useCallback(
-    (publish: boolean) => {
-      const built = validateAndBuildDraft();
-      if (!built) {
-        setShowPublishConfirm(false);
-        return;
-      }
-
-      const { payload, previewUrl } = built;
-      const activeEdit = editingItemRef.current;
-
-      if (activeEdit) {
-        onUpdateItem?.(activeEdit.id, payload, { publish });
-        playSound(publish ? 'craft' : 'xp');
-        setSentToast({
-          itemName: payload.name,
-          previewUrl,
-          mode: publish ? 'published_existing' : 'draft_updated',
-        });
-        setShowPublishConfirm(false);
-        setErrorMsg(null);
-        setConfirmReset(false);
-        return;
-      }
-
-      onSendItem(payload, { publish });
-      playSound('craft');
-      setSentToast({
-        itemName: payload.name,
-        previewUrl,
-        mode: publish ? 'published_new' : 'draft_created',
-      });
-
-      // Cancel any pending auto-save and persist a clean draft keeping tool preferences
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      dirtyRef.current = false;
-
-      const blankPixels = createBlankPixels();
-      const clearedEditor: PixelCanvasEditorState = {
-        ...toolPrefsRef.current,
-        undoStack: [],
-        redoStack: [],
-      };
-      editorStateRef.current = clearedEditor;
-
-      const cleanDraft: StudioDraft = {
-        version: 1,
-        pixels: blankPixels,
-        name: '',
-        description: '',
-        category,
-        rarity,
-        enchanted: false,
-        ...clearedEditor,
-        updatedAt: Date.now(),
-      };
-      latestDraftRef.current = cleanDraft;
-      saveStudioDraft(workspaceKeyRef.current, cleanDraft);
-
-      // Reset studio immediately so they can craft another item right away
-      setPixels(blankPixels);
-      setName('');
-      lastAutoTemplateNameRef.current = null;
-      setDescription('');
-      setEnchanted(false);
-      setErrorMsg(null);
-      setConfirmReset(false);
+    // 4. On validation/publish error, show error and close modal without resetting
+    if (!res.ok) {
+      setErrorMsg(res.error || 'Draw pixel art and give your item a name before publishing.');
       setShowPublishConfirm(false);
-      setSaveStatus('idle');
-      setHistoryResetToken((t) => t + 1);
-    },
-    [category, onSendItem, onUpdateItem, rarity, validateAndBuildDraft]
-  );
+      playSound('click');
+      return;
+    }
 
-  const handleFormSubmit = useCallback(
-    (e: React.FormEvent) => {
-      e.preventDefault();
-      // Default form submission performs the safe, reversible unpublished save
-      commitItem(false);
-    },
-    [commitItem]
-  );
+    // 5. On success: clear refs + history, reset blank canvas, show published toast, play craft
+    const publishedName = snapshot.name.trim();
+    const publishedPreviewUrl = renderPixelsToDataUrl(snapshot.pixels, 4);
+    if (currentId) {
+      clearStudioItemHistory(workspaceKeyRef.current, currentId);
+    }
+    resetToBlankCanvas(true);
+    setPublishedToast({
+      itemName: publishedName,
+      previewUrl: publishedPreviewUrl,
+    });
+    playSound('craft');
+  }, [onPublishItem, resetToBlankCanvas]);
 
-  const handleRequestPublish = useCallback(() => {
-    const built = validateAndBuildDraft();
-    if (!built) return;
-    setErrorMsg(null);
-    setShowPublishConfirm(true);
+  const handleConfirmDelete = useCallback(() => {
+    const targetId = activeItemIdRef.current;
+    if (!targetId) {
+      setShowDeleteConfirm(false);
+      return;
+    }
+    // Cancel debounce timer, clear dirty/refs, and reset blank canvas BEFORE calling onDeleteItem
+    clearStudioItemHistory(workspaceKeyRef.current, targetId);
+    resetToBlankCanvas(true);
+    playSound('erase');
+    onDeleteItem(targetId);
+  }, [onDeleteItem, resetToBlankCanvas]);
+
+  const handleNewItemClick = useCallback(() => {
     playSound('click');
-  }, [validateAndBuildDraft]);
-
-  const handleCancelEditClick = useCallback(() => {
-    playSound('click');
-    setShowPublishConfirm(false);
-    setErrorMsg(null);
-    setConfirmReset(false);
-    onCancelEdit?.();
-  }, [onCancelEdit]);
-
-  const isPublishedToast =
-    sentToast?.mode === 'published_new' || sentToast?.mode === 'published_existing';
+    flushAutoSave();
+    resetToBlankCanvas(true);
+    onStartNewItem();
+  }, [flushAutoSave, resetToBlankCanvas, onStartNewItem]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', width: '100%' }}>
-      {/* Scoped Pixel Tablet 16:10 layout, dual actions, edit banner, & publish modal */}
+      {/* Scoped Pixel Tablet 16:10 layout, auto-save header, & confirmation modals */}
       <style>{`
         .cf-studio-grid {
           display: grid;
@@ -788,57 +774,6 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
         .cf-float-sprite {
           animation: cfItemFloat 2.4s ease-in-out infinite;
         }
-        .cf-edit-banner {
-          padding: 10px 14px;
-          background: linear-gradient(90deg, #3b2d14, #55401a);
-          border: 3px solid #d99b14;
-          box-shadow: inset 3px 3px 0 0 #7a5c24, inset -3px -3px 0 0 #261c0a, 0 6px 18px rgba(0,0,0,0.45);
-          color: #fff8dc;
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          flex-wrap: wrap;
-          gap: 12px;
-        }
-        .cf-edit-banner-info {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          min-width: 0;
-          flex: 1;
-        }
-        .cf-studio-actions {
-          display: grid;
-          grid-template-columns: repeat(2, minmax(0, 1fr));
-          gap: 8px;
-          width: 100%;
-        }
-        @media (max-width: 460px) {
-          .cf-studio-actions {
-            grid-template-columns: 1fr;
-          }
-        }
-        .cf-btn-draft {
-          background-color: #3d5a80;
-          color: #ffffff;
-          box-shadow:
-            inset 3px 3px 0 0 #6b8eb8,
-            inset -3px -3px 0 0 #233752,
-            0 4px 0 0 rgba(0, 0, 0, 0.4);
-        }
-        .cf-btn-draft:hover:not(:disabled) {
-          background-color: #4b6d99;
-          box-shadow:
-            inset 3px 3px 0 0 #82a6d1,
-            inset -3px -3px 0 0 #2a4161,
-            0 4px 0 0 rgba(0, 0, 0, 0.45);
-        }
-        .cf-btn-draft:active:not(:disabled) {
-          box-shadow:
-            inset 3px 3px 0 0 #233752,
-            inset -3px -3px 0 0 #6b8eb8,
-            0 1px 0 0 rgba(0, 0, 0, 0.4);
-        }
         .cf-action-hint {
           padding: 7px 9px;
           background: #23232c;
@@ -847,7 +782,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
           font-size: 11px;
           line-height: 1.4;
         }
-        .cf-publish-modal-backdrop {
+        .cf-studio-modal-backdrop {
           position: fixed;
           inset: 0;
           z-index: 1300;
@@ -857,7 +792,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
           justify-content: center;
           padding: 16px;
         }
-        .cf-publish-modal {
+        .cf-studio-modal {
           width: 100%;
           max-width: 460px;
           display: flex;
@@ -878,116 +813,39 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
           line-height: 1.4;
           color: #f0f0f8;
         }
-        .cf-publish-modal-actions {
+        .cf-delete-warning {
+          padding: 10px 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          border-left: 4px solid #ff5555;
+          font-size: 12px;
+          line-height: 1.4;
+          color: #ffe2e2;
+          background-color: #361414;
+        }
+        .cf-studio-modal-actions {
           display: grid;
           grid-template-columns: 1fr 1.25fr;
           gap: 10px;
         }
         @media (max-width: 420px) {
-          .cf-publish-modal-actions {
+          .cf-studio-modal-actions {
             grid-template-columns: 1fr;
           }
         }
       `}</style>
 
-      {/* Prominent Banner when Editing an Existing Unpublished Item */}
-      {editingItem && (
-        <div
-          className="cf-edit-banner"
-          role="region"
-          aria-label={`Editing unpublished item ${editingItem.name}`}
-        >
-          <div className="cf-edit-banner-info">
-            <div
-              className={`mc-slot ${enchanted ? 'mc-enchanted' : ''}`}
-              style={{
-                width: '48px',
-                height: '48px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexShrink: 0,
-              }}
-            >
-              {hasPixels ? (
-                <img
-                  src={previewDataUrl}
-                  alt={name || editingItem.name}
-                  className="mc-pixelated"
-                  style={{ width: '38px', height: '38px', objectFit: 'contain' }}
-                />
-              ) : (
-                <span style={{ fontSize: '18px' }}>✏️</span>
-              )}
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <span
-                  style={{
-                    fontWeight: 800,
-                    fontSize: '14px',
-                    color: '#ffdf5d',
-                    textShadow: '2px 2px 0 #1f1606',
-                    wordBreak: 'break-word',
-                  }}
-                >
-                  ✏️ Editing Unpublished Item: {editingItem.name}
-                </span>
-                <span
-                  className="mc-badge"
-                  style={{
-                    fontSize: '10px',
-                    padding: '2px 6px',
-                    backgroundColor: '#2c2240',
-                    color: '#e5d4ff',
-                    border: '1px solid #a87fff',
-                  }}
-                >
-                  🔒 PRIVATE
-                </span>
-              </div>
-              <div style={{ fontSize: '12px', color: '#f3e5be', marginTop: '3px' }}>
-                Only you can see this item until published. Your separate new-item draft is safely
-                paused while editing.
-              </div>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleCancelEditClick}
-            className="mc-btn"
-            style={{
-              minHeight: '44px',
-              padding: '6px 14px',
-              fontSize: '12px',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            ✕ Cancel Edit
-          </button>
-        </div>
-      )}
-
-      {/* Celebratory Save / Publish Toast */}
-      {sentToast && (
+      {/* Celebratory Published Toast */}
+      {publishedToast && (
         <div
           className="mc-panel"
           role="status"
           aria-live="polite"
           style={{
             padding: '10px 14px',
-            background: isPublishedToast
-              ? 'linear-gradient(90deg, #2d6a27, #3e8e35)'
-              : 'linear-gradient(90deg, #2e4361, #3e5b84)',
-            border: isPublishedToast ? '3px solid #1b3f17' : '3px solid #1a273b',
+            background: 'linear-gradient(90deg, #2d6a27, #3e8e35)',
+            border: '3px solid #1b3f17',
             color: '#fff',
             display: 'flex',
             alignItems: 'center',
@@ -1007,8 +865,8 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
             }}
           >
             <img
-              src={sentToast.previewUrl}
-              alt={sentToast.itemName}
+              src={publishedToast.previewUrl}
+              alt={publishedToast.itemName}
               className="mc-pixelated"
               style={{ width: '40px', height: '40px' }}
             />
@@ -1018,50 +876,25 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
               style={{
                 fontWeight: 800,
                 fontSize: '14px',
-                textShadow: isPublishedToast ? '2px 2px 0 #143310' : '2px 2px 0 #131f30',
+                textShadow: '2px 2px 0 #143310',
               }}
             >
-              {sentToast.mode === 'published_new' && '📢 ITEM PUBLISHED TO REALM!'}
-              {sentToast.mode === 'published_existing' && '📢 ITEM PUBLISHED TO REALM!'}
-              {sentToast.mode === 'draft_created' && '🔒 SAVED AS UNPUBLISHED DRAFT!'}
-              {sentToast.mode === 'draft_updated' && '💾 UNPUBLISHED CHANGES SAVED!'}
+              📢 ITEM PUBLISHED TO REALM!
             </div>
             <div
               style={{
                 fontSize: '13px',
-                color: isPublishedToast ? '#e8ffe4' : '#e6f0ff',
+                color: '#e8ffe4',
                 marginTop: '2px',
               }}
             >
-              {sentToast.mode === 'published_new' && (
-                <>
-                  <strong>{sentToast.itemName}</strong> is now live for everyone to see and vote on!
-                  Editing is locked. Ready to craft another!
-                </>
-              )}
-              {sentToast.mode === 'published_existing' && (
-                <>
-                  <strong>{sentToast.itemName}</strong> is now visible to everyone in the Realm for
-                  voting, and editing is locked!
-                </>
-              )}
-              {sentToast.mode === 'draft_created' && (
-                <>
-                  <strong>{sentToast.itemName}</strong> is saved privately! Only you can see and
-                  keep editing it until you publish. Ready to craft another!
-                </>
-              )}
-              {sentToast.mode === 'draft_updated' && (
-                <>
-                  <strong>{sentToast.itemName}</strong> was updated privately! Only you can see it —
-                  keep editing anytime or publish when ready.
-                </>
-              )}
+              <strong>{publishedToast.itemName}</strong> is now live for everyone to see and vote
+              on! Editing is locked. Ready to craft another!
             </div>
           </div>
           <button
             type="button"
-            onClick={() => setSentToast(null)}
+            onClick={() => setPublishedToast(null)}
             className="mc-btn"
             style={{ minHeight: '40px', minWidth: '40px', padding: '4px 10px', fontSize: '12px' }}
             aria-label="Dismiss notification"
@@ -1101,42 +934,8 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
             >
               ⛏️ PIXEL CRAFTING BENCH
             </h2>
-            {isEditing ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                <span
-                  className="mc-badge"
-                  role="status"
-                  aria-live="polite"
-                  style={{
-                    fontSize: '10px',
-                    padding: '3px 7px',
-                    backgroundColor: '#4d3b14',
-                    color: '#ffdf5d',
-                    border: '2px solid #b8860b',
-                    textTransform: 'none',
-                  }}
-                >
-                  ✏️ Editing Saved Item
-                </span>
-                <button
-                  type="button"
-                  onClick={handleResetDraft}
-                  className={`mc-btn ${confirmReset ? 'mc-btn-red' : ''}`}
-                  style={{
-                    minHeight: '30px',
-                    padding: '3px 8px',
-                    fontSize: '10px',
-                  }}
-                  title={
-                    confirmReset
-                      ? 'Tap again to revert unsaved edits on this item'
-                      : 'Revert unsaved changes back to the last saved version'
-                  }
-                >
-                  {confirmReset ? 'Tap again to revert' : '↩ Revert'}
-                </button>
-              </div>
-            ) : hasDraftContent ? (
+
+            {activeItem !== null || saveStatus === 'saving' ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                 <span
                   className="mc-badge"
@@ -1151,51 +950,79 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                     textTransform: 'none',
                   }}
                 >
-                  {saveStatus === 'saving' ? '⏳ Saving draft...' : '✓ Draft auto-saved'}
+                  {saveStatus === 'saving' ? '⏳ Saving...' : '✓ Auto-saved'}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleResetDraft}
-                  className={`mc-btn ${confirmReset ? 'mc-btn-red' : ''}`}
-                  style={{
-                    minHeight: '30px',
-                    padding: '3px 8px',
-                    fontSize: '10px',
-                  }}
-                  title={
-                    confirmReset
-                      ? 'Tap again to clear your saved draft'
-                      : 'Clear draft and start fresh'
-                  }
-                >
-                  {confirmReset ? 'Tap again to clear' : '🗑️ Reset'}
-                </button>
+
+                {activeItem !== null && (
+                  <>
+                    <span
+                      className="mc-badge"
+                      title="Only you can see this item until you publish it"
+                      style={{
+                        fontSize: '10px',
+                        padding: '3px 7px',
+                        backgroundColor: '#5b1d82',
+                        color: '#ffe28a',
+                        border: '2px solid #d982ff',
+                        textTransform: 'none',
+                      }}
+                    >
+                      🔒 Unpublished
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={handleNewItemClick}
+                      className="mc-btn"
+                      style={{
+                        minHeight: '32px',
+                        padding: '3px 9px',
+                        fontSize: '10px',
+                      }}
+                      title="Start a fresh blank item (your current unpublished item stays saved)"
+                    >
+                      ＋ New Item
+                    </button>
+                  </>
+                )}
               </div>
             ) : (
-              <span
-                style={{
-                  fontSize: '11px',
-                  color: '#444',
-                  fontWeight: 700,
-                }}
-              >
-                16×16 Sprite • Auto-save ON
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span
+                  style={{
+                    fontSize: '11px',
+                    color: '#444',
+                    fontWeight: 700,
+                  }}
+                >
+                  16×16 Sprite • Auto-save ON
+                </span>
+                {unpublishedCount > 0 && onOpenUnpublishedList && (
+                  <button
+                    type="button"
+                    onClick={onOpenUnpublishedList}
+                    className="mc-btn mc-btn-purple"
+                    style={{
+                      minHeight: '32px',
+                      padding: '3px 9px',
+                      fontSize: '10px',
+                    }}
+                    title="View your saved unpublished items in Shared Chest"
+                  >
+                    🔒 Unpublished ({unpublishedCount})
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
           <PixelCanvas
             key={canvasKey}
             pixels={pixels}
-            onChange={(next) => {
-              setPixels(next);
-              if (errorMsg) setErrorMsg(null);
-              patchDraftAndSchedule({ pixels: next });
-            }}
+            onChange={handlePixelsChange}
             onTemplateSelect={handleTemplateSelect}
             initialEditorState={canvasInitialEditorState}
             onEditorStateChange={handleEditorStateChange}
-            historyResetToken={historyResetToken}
           />
         </div>
 
@@ -1251,7 +1078,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                 {hasPixels ? (
                   <img
                     src={previewDataUrl}
-                    alt={name || 'Item preview'}
+                    alt={currentDisplayName}
                     className="mc-pixelated cf-float-sprite"
                     style={{ width: '64px', height: '64px', objectFit: 'contain' }}
                   />
@@ -1288,7 +1115,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                     wordBreak: 'break-word',
                   }}
                 >
-                  {name.trim() || 'Unnamed Creation'}
+                  {name.trim() || 'Untitled Item'}
                 </div>
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', alignItems: 'center' }}>
@@ -1351,10 +1178,10 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                   }}
                 >
                   By <strong style={{ color: '#c4e0ff' }}>{currentPlayer.name}</strong> •{' '}
-                  {isEditing ? (
-                    <strong style={{ color: '#ffdf5d' }}>🔒 Unpublished (Only You)</strong>
+                  {activeItem ? (
+                    <strong style={{ color: '#ffe28a' }}>🔒 Unpublished (Only You)</strong>
                   ) : (
-                    <strong style={{ color: '#c8d6e5' }}>Private until Published</strong>
+                    <strong style={{ color: '#c8d6e5' }}>Auto-saves privately</strong>
                   )}
                 </div>
               </div>
@@ -1378,9 +1205,13 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                 maxLength={40}
                 onChange={(e) => {
                   const nextName = e.target.value;
+                  latestInputRef.current = {
+                    ...latestInputRef.current,
+                    name: nextName,
+                  };
                   setName(nextName);
                   if (errorMsg) setErrorMsg(null);
-                  patchDraftAndSchedule({ name: nextName });
+                  scheduleAutoSave();
                 }}
                 placeholder="e.g. Super Creeper Crusher"
                 style={{ flex: 1, minHeight: '44px', fontSize: '14px' }}
@@ -1425,8 +1256,14 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                     key={cat.id}
                     type="button"
                     onClick={() => {
+                      latestInputRef.current = {
+                        ...latestInputRef.current,
+                        category: cat.id,
+                      };
                       setCategory(cat.id);
-                      patchDraftAndSchedule({ category: cat.id });
+                      if (activeItemIdRef.current !== null) {
+                        scheduleAutoSave();
+                      }
                       playSound('click');
                     }}
                     className={`mc-btn ${selected ? 'mc-btn-gold' : ''}`}
@@ -1469,8 +1306,14 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
                     key={r.id}
                     type="button"
                     onClick={() => {
+                      latestInputRef.current = {
+                        ...latestInputRef.current,
+                        rarity: r.id,
+                      };
                       setRarity(r.id);
-                      patchDraftAndSchedule({ rarity: r.id });
+                      if (activeItemIdRef.current !== null) {
+                        scheduleAutoSave();
+                      }
                       playSound('click');
                     }}
                     className="mc-btn"
@@ -1517,8 +1360,12 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
               aria-checked={enchanted}
               onClick={() => {
                 const next = !enchanted;
+                latestInputRef.current = {
+                  ...latestInputRef.current,
+                  enchanted: next,
+                };
                 setEnchanted(next);
-                patchDraftAndSchedule({ enchanted: next });
+                scheduleAutoSave();
                 playSound(next ? 'xp' : 'click');
               }}
               className={`mc-btn ${enchanted ? 'mc-btn-purple' : ''}`}
@@ -1554,8 +1401,12 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
               value={description}
               onChange={(e) => {
                 const nextDesc = e.target.value;
+                latestInputRef.current = {
+                  ...latestInputRef.current,
+                  description: nextDesc,
+                };
                 setDescription(nextDesc);
-                patchDraftAndSchedule({ description: nextDesc });
+                scheduleAutoSave();
               }}
               placeholder="Example: Shoots bouncing lava snowballs and gives you super speed!"
               style={{
@@ -1584,68 +1435,71 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
             </div>
           )}
 
-          {/* Dual Actions: Save Unpublished vs Publish to Realm */}
+          {/* Single Primary CTA: Publish It */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
-            <div className="cf-studio-actions">
-              <button
-                type="submit"
-                className="mc-btn cf-btn-draft"
-                style={{
-                  width: '100%',
-                  minHeight: '54px',
-                  padding: '8px 10px',
-                  fontSize: '13px',
-                  fontWeight: 800,
-                  letterSpacing: '0.4px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px',
-                  cursor: 'pointer',
-                }}
-              >
-                <span style={{ fontSize: '17px' }}>💾</span>
-                <span>{isEditing ? 'Save Changes' : 'Save Draft'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleRequestPublish}
-                className="mc-btn mc-btn-green"
-                style={{
-                  width: '100%',
-                  minHeight: '54px',
-                  padding: '8px 10px',
-                  fontSize: '13px',
-                  fontWeight: 800,
-                  letterSpacing: '0.4px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px',
-                  cursor: 'pointer',
-                }}
-              >
-                <span style={{ fontSize: '17px' }}>📢</span>
-                <span>Publish Item</span>
-              </button>
-            </div>
+            <button
+              type="submit"
+              className="mc-btn mc-btn-green"
+              style={{
+                width: '100%',
+                minHeight: '54px',
+                padding: '10px 14px',
+                fontSize: '14px',
+                fontWeight: 800,
+                letterSpacing: '0.4px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px',
+                cursor: 'pointer',
+              }}
+            >
+              <span style={{ fontSize: '18px' }}>📢</span>
+              <span>Publish It</span>
+            </button>
 
             <div className="cf-action-hint">
-              {isEditing ? (
+              {activeItem ? (
                 <>
-                  🔒 <strong>Save Changes</strong> keeps this item private &amp; editable.{' '}
-                  📢 <strong>Publish Item</strong> shares it with everyone for voting and locks
-                  editing.
+                  ✓ <strong>Auto-saved privately</strong> (only you can see it). Tap{' '}
+                  <strong>Publish It</strong> to share with your Realm and lock editing.
                 </>
               ) : (
                 <>
-                  🔒 <strong>Save Draft</strong> saves privately so only you can see &amp; edit it.{' '}
-                  📢 <strong>Publish Item</strong> shares it with everyone for voting and locks
-                  editing.
+                  ✨ Everything you draw or type <strong>auto-saves automatically</strong>. Tap{' '}
+                  <strong>Publish It</strong> when ready to share!
                 </>
               )}
             </div>
+
+            {activeItem && (
+              <div
+                style={{
+                  marginTop: '4px',
+                  paddingTop: '8px',
+                  borderTop: '2px solid #9a9a9a',
+                  display: 'flex',
+                  justifyContent: 'flex-end',
+                }}
+              >
+                <button
+                  type="button"
+                  className="mc-btn mc-btn-red"
+                  onClick={() => {
+                    setShowPublishConfirm(false);
+                    setShowDeleteConfirm(true);
+                    playSound('click');
+                  }}
+                  style={{
+                    minHeight: '40px',
+                    padding: '6px 12px',
+                    fontSize: '11px',
+                  }}
+                >
+                  🗑️ Delete Item
+                </button>
+              </div>
+            )}
           </div>
         </form>
       </div>
@@ -1653,7 +1507,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
       {/* Minecraft-Styled Publish Confirmation Modal */}
       {showPublishConfirm && (
         <div
-          className="cf-publish-modal-backdrop"
+          className="cf-studio-modal-backdrop"
           role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget) {
@@ -1663,7 +1517,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
           }}
         >
           <div
-            className="mc-panel cf-publish-modal"
+            className="mc-panel cf-studio-modal"
             role="dialog"
             aria-modal="true"
             aria-labelledby="cf-publish-modal-title"
@@ -1723,7 +1577,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
               >
                 <img
                   src={previewDataUrl}
-                  alt={name.trim() || 'Item preview'}
+                  alt={currentDisplayName}
                   className="mc-pixelated"
                   style={{ width: '52px', height: '52px', objectFit: 'contain' }}
                 />
@@ -1780,7 +1634,7 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
               </div>
             </div>
 
-            <div className="cf-publish-modal-actions">
+            <div className="cf-studio-modal-actions">
               <button
                 ref={cancelPublishBtnRef}
                 type="button"
@@ -1796,10 +1650,167 @@ export const ItemStudio: React.FC<ItemStudioProps> = ({
               <button
                 type="button"
                 className="mc-btn mc-btn-green"
-                onClick={() => commitItem(true)}
+                onClick={handleConfirmPublish}
                 style={{ minHeight: '48px', fontSize: '13px', fontWeight: 800 }}
               >
-                📢 Yes, Publish Now!
+                📢 Yes, Publish It!
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Minecraft-Styled Delete Confirmation Modal */}
+      {showDeleteConfirm && activeItem && (
+        <div
+          className="cf-studio-modal-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowDeleteConfirm(false);
+              playSound('click');
+            }
+          }}
+        >
+          <div
+            className="mc-panel cf-studio-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cf-delete-modal-title"
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '8px',
+              }}
+            >
+              <h3
+                id="cf-delete-modal-title"
+                style={{
+                  margin: 0,
+                  fontSize: '16px',
+                  color: '#8f1717',
+                  letterSpacing: '0.4px',
+                }}
+              >
+                🗑️ DELETE UNPUBLISHED ITEM?
+              </h3>
+              <button
+                type="button"
+                className="mc-btn"
+                onClick={() => {
+                  setShowDeleteConfirm(false);
+                  playSound('click');
+                }}
+                style={{ minHeight: '36px', minWidth: '36px', padding: '4px 8px', fontSize: '12px' }}
+                aria-label="Close delete confirmation"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div
+              className="mc-tooltip"
+              style={{
+                padding: '10px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+              }}
+            >
+              <div
+                className={`mc-slot ${enchanted ? 'mc-enchanted' : ''}`}
+                style={{
+                  width: '64px',
+                  height: '64px',
+                  flexShrink: 0,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {hasPixels ? (
+                  <img
+                    src={previewDataUrl}
+                    alt={currentDisplayName}
+                    className="mc-pixelated"
+                    style={{ width: '52px', height: '52px', objectFit: 'contain' }}
+                  />
+                ) : (
+                  <span aria-label="No pixel art yet" style={{ fontSize: '26px' }}>
+                    ✏️
+                  </span>
+                )}
+              </div>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div
+                  style={{
+                    fontSize: '14px',
+                    fontWeight: 700,
+                    color: activeRarity.color,
+                    textShadow: '2px 2px 0 #000',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {currentDisplayName}
+                </div>
+                <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '4px' }}>
+                  <span
+                    className="mc-badge"
+                    style={{
+                      backgroundColor: activeRarity.bg,
+                      color: activeRarity.color,
+                      fontSize: '10px',
+                      padding: '2px 6px',
+                      border: `1px solid ${activeRarity.color}`,
+                    }}
+                  >
+                    {activeRarity.label}
+                  </span>
+                  <span
+                    className="mc-badge"
+                    style={{
+                      backgroundColor: '#2c2c3c',
+                      color: '#e0e0ff',
+                      fontSize: '10px',
+                      padding: '2px 6px',
+                      border: '1px solid #5a5a7a',
+                    }}
+                  >
+                    {activeCategory.icon} {activeCategory.label}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="mc-panel-dark cf-delete-warning">
+              <div>
+                ⚠️ <strong>Permanently delete this unpublished item?</strong> This cannot be undone.
+              </div>
+            </div>
+
+            <div className="cf-studio-modal-actions">
+              <button
+                ref={cancelDeleteBtnRef}
+                type="button"
+                className="mc-btn"
+                onClick={() => {
+                  setShowDeleteConfirm(false);
+                  playSound('click');
+                }}
+                style={{ minHeight: '48px', fontSize: '12px' }}
+              >
+                Keep Item
+              </button>
+              <button
+                type="button"
+                className="mc-btn mc-btn-red"
+                onClick={handleConfirmDelete}
+                style={{ minHeight: '48px', fontSize: '13px', fontWeight: 800 }}
+              >
+                🗑️ Yes, Delete
               </button>
             </div>
           </div>
